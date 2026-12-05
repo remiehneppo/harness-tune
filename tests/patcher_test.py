@@ -11,9 +11,9 @@ from harness_tune.core.patcher import IsolatedPatcher
 
 class TestIsolatedPatcher(unittest.TestCase):
     def test_materialize_in_separate_directory(self):
-        with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as out_dir:
+        with tempfile.TemporaryDirectory() as source_dir:
             src = Path(source_dir)
-            out = Path(out_dir)
+            out = src / "optimized" / "candidates"
 
             (src / "configs").mkdir()
             (src / "configs" / "runtime.yaml").write_text("max_steps: 10\n", encoding="utf-8")
@@ -28,12 +28,13 @@ class TestIsolatedPatcher(unittest.TestCase):
                     "runtime_policy": "configs/runtime.yaml",
                     "system_prompt": "prompts/system.md",
                 },
-                immutable_boundaries=["secrets/**"],
+                immutable_boundaries=[],
                 base_dir=src,
             )
-            manifest.save(src / "configs" / "harness.manifest.json")
+            manifest.save(src / "configs" / "custom.manifest.json")
+            (src / "configs" / "harness.manifest.json").write_text("original", encoding="utf-8")
 
-            loaded_manifest = HarnessManifest.load(src / "configs" / "harness.manifest.json")
+            loaded_manifest = HarnessManifest.load(src / "configs" / "custom.manifest.json")
             self.assertEqual(loaded_manifest.base_dir, src.resolve())
 
             cand = HarnessCandidate(
@@ -62,6 +63,10 @@ class TestIsolatedPatcher(unittest.TestCase):
             patcher = IsolatedPatcher()
             new_manifest = patcher.materialize(loaded_manifest, cand, out)
 
+            self.assertEqual(new_manifest.manifest_rel_path, "configs/custom.manifest.json")
+            self.assertEqual((new_manifest.base_dir / "configs/harness.manifest.json").read_text(), "original")
+            self.assertFalse((new_manifest.base_dir / "optimized/candidates").exists())
+
             # Verify baseline was NOT modified
             original_runtime = yaml.safe_load((src / "configs" / "runtime.yaml").read_text())
             self.assertEqual(original_runtime["max_steps"], 10)
@@ -89,7 +94,7 @@ class TestIsolatedPatcher(unittest.TestCase):
                 version="1.0.0",
                 model_profile=ModelProfile("local", "arex-2"),
                 surfaces={"runtime_policy": "configs/runtime.yaml"},
-                immutable_boundaries=["secrets/**"],
+                immutable_boundaries=[],
                 base_dir=src,
             )
 

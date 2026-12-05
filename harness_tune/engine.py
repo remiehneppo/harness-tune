@@ -5,6 +5,7 @@ import inspect
 import json
 import shutil
 import time
+from uuid import uuid4
 import yaml
 from dataclasses import asdict
 from pathlib import Path
@@ -16,8 +17,8 @@ from harness_tune.core.failure_miner import FailureMiner, EvidenceBundle
 from harness_tune.core.proposer import DedicatedProposer, HarnessCandidate
 from harness_tune.core.patcher import IsolatedPatcher
 from harness_tune.core.regression_gate import RegressionGate, EvaluationMetrics, GateResult
-from harness_tune.core.registry import HarnessRegistry
-from harness_tune.agents.base import AbstractCodingAgent
+from harness_tune.core.registry import HarnessRegistry, LineageNode
+from harness_tune.agents.base import AbstractCodingAgent, CandidateEvaluationError
 from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkSplit, BenchmarkTask
 
 
@@ -40,7 +41,7 @@ class HarnessEvolutionEngine:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._explicit_gate = regression_gate
         self.gate = regression_gate or RegressionGate()
-        self.patcher = patcher or IsolatedPatcher()
+        self.patcher = patcher or IsolatedPatcher(excluded_root=self.output_dir)
         self.miner = FailureMiner()
         self.registry = HarnessRegistry(self.output_dir / ".registry")
 
@@ -69,14 +70,18 @@ class HarnessEvolutionEngine:
         return asdict(m)
 
     @staticmethod
-    def _reload_manifest(manifest_dir: Path) -> HarnessManifest:
-        configs_manifest = manifest_dir / "configs" / "harness.manifest.json"
-        if configs_manifest.exists():
-            loaded = HarnessManifest.load(configs_manifest)
-        else:
-            loaded = HarnessManifest.load(manifest_dir / "harness.manifest.json")
-        loaded.base_dir = manifest_dir
-        return loaded
+    def _validate_traces(
+        harness: HarnessManifest, tasks: List[BenchmarkTask], traces: List[ExecutionTrace]
+    ) -> None:
+        expected = sorted(task.task_id for task in tasks)
+        actual = sorted(trace.task_id for trace in traces)
+        if actual != expected or any(
+            trace.harness_id != harness.harness_id
+            or trace.model_name != harness.model_profile.model_name
+            or trace.error_summary and trace.error_summary.startswith("Docker task execution error:")
+            for trace in traces
+        ):
+            raise ValueError("Benchmark evidence does not match the expected harness, model, and tasks.")
 
     def _run_benchmark_eval(
         self,
@@ -110,12 +115,12 @@ class HarnessEvolutionEngine:
         max_rounds: int = 1,
         precomputed_baseline: Optional[Dict[str, List[ExecutionTrace]]] = None,
         fast_screen_failed_only: bool = False,
+        precomputed_identity: Optional[str] = None,
     ) -> Dict[str, Any]:
         cycle_start = time.time()
         if self._explicit_gate is None:
             manifest_gate = self._load_gate_from_manifest(baseline_manifest)
-            if manifest_gate is not None:
-                self.gate = manifest_gate
+            self.gate = manifest_gate or RegressionGate()
 
         print("\n==================================================")
         print("🚀 Starting Harness Optimization Cycle")
@@ -128,6 +133,12 @@ class HarnessEvolutionEngine:
         print("==================================================\n")
 
         split: BenchmarkSplit = self.benchmark.get_split()
+        task_ids = [task.task_id for task in split.held_in + split.held_out + split.untouched_audit]
+        if not split.held_in or not split.held_out or len(task_ids) != len(set(task_ids)):
+            raise ValueError("Optimization requires nonempty, disjoint splits with unique task IDs.")
+        baseline_identity = self.benchmark.evaluation_identity(
+            self.agent, baseline_manifest, split.held_in + split.held_out
+        )
         scratch_dir = self.output_dir / "workspace_runs"
         scratch_dir.mkdir(parents=True, exist_ok=True)
         reports_dir = self.output_dir / "reports"
@@ -135,6 +146,12 @@ class HarnessEvolutionEngine:
 
         # 1. Obtain or evaluate Baseline on Held-in & Held-out
         print("📊 [Phase 1/5] Evaluating Baseline Harness...")
+        if precomputed_baseline is not None and precomputed_identity != baseline_identity:
+            if getattr(self.benchmark, "refresh_stale_baseline", False):
+                print("   Baseline provenance changed. Re-running held-in and held-out.")
+                precomputed_baseline = None
+            else:
+                raise ValueError("Baseline evidence has missing or incompatible provenance. Run benchmark again.")
         if precomputed_baseline is not None:
             print("   ♻️  Reusing precomputed baseline traces.")
             traces_baseline_in = list(precomputed_baseline.get("held_in", []))
@@ -153,6 +170,8 @@ class HarnessEvolutionEngine:
                 checkpoint_file=scratch_dir / "baseline_held_out" / "checkpoint.jsonl",
             )
 
+        self._validate_traces(baseline_manifest, split.held_in, traces_baseline_in)
+        self._validate_traces(baseline_manifest, split.held_out, traces_baseline_ho)
         metrics_baseline_in = EvaluationMetrics.from_traces(traces_baseline_in)
         metrics_baseline_ho = EvaluationMetrics.from_traces(traces_baseline_ho)
         print(f"   Baseline Held-in Pass:  {metrics_baseline_in.pass_rate:.1%} ({metrics_baseline_in.passed_runs}/{metrics_baseline_in.total_runs})")
@@ -161,6 +180,7 @@ class HarnessEvolutionEngine:
         (reports_dir / "baseline_traces.json").write_text(
             json.dumps(
                 {
+                    "evaluation_identity": baseline_identity,
                     "held_in": self._serialize_traces(traces_baseline_in),
                     "held_out": self._serialize_traces(traces_baseline_ho),
                     "metrics_in": self._serialize_metrics(metrics_baseline_in),
@@ -181,7 +201,7 @@ class HarnessEvolutionEngine:
         best_overall_cand: Optional[HarnessCandidate] = None
         best_overall_gate: Optional[GateResult] = None
 
-        candidates_dir = self.output_dir / "candidates"
+        candidates_dir = self.output_dir / "candidates" / uuid4().hex
         candidates_dir.mkdir(parents=True, exist_ok=True)
         promoted_dir = self.output_dir / "promoted_harness"
 
@@ -222,7 +242,11 @@ class HarnessEvolutionEngine:
                 evidence=evidence,
                 max_proposals=max_proposals,
                 traces=current_traces_in,
-                history=round_history,
+                history=[
+                    {key: entry[key] for key in ("round", "candidate_id", "hypothesis", "patches")
+                     if key in entry}
+                    for entry in round_history
+                ],
             )
             print(f"   Generated {len(candidates)} candidate patches.")
             loc_meta = getattr(self.proposer, "last_localization", None)
@@ -252,18 +276,50 @@ class HarnessEvolutionEngine:
 
             print(f"\n🧪 [Phase 4/5] {round_label}Materializing and Screening Candidates...")
             accepted_in_round: List[
-                tuple[HarnessCandidate, HarnessManifest, GateResult, List[ExecutionTrace]]
+                tuple[HarnessCandidate, HarnessManifest, GateResult, List[ExecutionTrace], LineageNode]
             ] = []
             round_results: List[Dict[str, Any]] = []
 
+            def reject_candidate(candidate: HarnessCandidate, reason: str) -> None:
+                entry = {
+                    "round": round_idx,
+                    "candidate_id": candidate.candidate_id,
+                    "hypothesis": candidate.hypothesis,
+                    "patches": [asdict(patch) for patch in candidate.patches],
+                    "accepted": False,
+                    "reason": reason,
+                }
+                print(f"      Gate Decision: REJECTED ({reason})")
+                round_results.append(entry)
+                round_history.append(entry)
+
+            seen_candidate_ids = set()
             for cand in candidates:
+                if not cand.candidate_id or any(
+                    not (char.isascii() and (char.isalnum() or char in "_-.")) for char in cand.candidate_id
+                ):
+                    print(f"   Skipping invalid candidate ID: {cand.candidate_id!r}")
+                    continue
+                if cand.candidate_id in seen_candidate_ids:
+                    print(f"   Skipping duplicate candidate ID: {cand.candidate_id}")
+                    continue
+                seen_candidate_ids.add(cand.candidate_id)
                 print(f"\n   -> Candidate [{cand.candidate_id}]: {cand.hypothesis}")
                 try:
+                    validate_patches = getattr(self.agent, "validate_patches", None)
+                    if validate_patches is not None:
+                        validate_patches(cand)
                     cand_manifest = self.patcher.materialize(
                         baseline_manifest=current_manifest,
                         candidate=cand,
                         output_base_dir=candidates_dir,
                     )
+                    validate_candidate = getattr(self.agent, "validate_candidate", None)
+                    if validate_candidate is not None:
+                        validate_candidate(cand_manifest)
+                except CandidateEvaluationError as exc:
+                    reject_candidate(cand, str(exc))
+                    continue
                 except Exception as ex:
                     print(f"      ❌ Failed to materialize patch: {ex}")
                     entry = {
@@ -282,51 +338,39 @@ class HarnessEvolutionEngine:
                 in_ckpt = cand_runs_dir / "held_in" / "checkpoint.jsonl"
                 ho_ckpt = cand_runs_dir / "held_out" / "checkpoint.jsonl"
 
-                # Optional 2-stage fast screening on failed held-in tasks first
-                if fast_screen_failed_only:
-                    failed_in_tasks = [
-                        held_in_by_id[tr.task_id]
-                        for tr in current_traces_in
-                        if not tr.passed and tr.task_id in held_in_by_id
-                    ]
-                    if failed_in_tasks and len(failed_in_tasks) < len(split.held_in):
-                        print(f"      ⚡ Stage A Fast Screen on {len(failed_in_tasks)} failed held-in tasks...")
-                        screen_traces = self._run_benchmark_eval(
-                            harness=cand_manifest,
-                            tasks=failed_in_tasks,
-                            work_base_dir=cand_runs_dir / "held_in",
-                            checkpoint_file=in_ckpt,
-                        )
-                        fixed_count = sum(1 for tr in screen_traces if tr.passed)
-                        if fixed_count == 0:
-                            reason = (
-                                f"Fast-screen rejected: fixed 0/{len(failed_in_tasks)} failed held-in tasks"
+                try:
+                    # Optional 2-stage fast screening on failed held-in tasks first
+                    if fast_screen_failed_only:
+                        failed_in_tasks = [
+                            held_in_by_id[tr.task_id]
+                            for tr in current_traces_in
+                            if not tr.passed and tr.task_id in held_in_by_id
+                        ]
+                        if failed_in_tasks and len(failed_in_tasks) < len(split.held_in):
+                            print(f"      ⚡ Stage A Fast Screen on {len(failed_in_tasks)} failed held-in tasks...")
+                            screen_traces = self._run_benchmark_eval(
+                                harness=cand_manifest,
+                                tasks=failed_in_tasks,
+                                work_base_dir=cand_runs_dir / "held_in",
+                                checkpoint_file=in_ckpt,
                             )
-                            print(f"      Gate Decision: REJECTED ({reason})")
-                            self.registry.record_run(
-                                manifest=cand_manifest,
-                                parent_version=current_manifest.version,
-                                in_pass=current_metrics_in.pass_rate,
-                                ho_pass=current_metrics_ho.pass_rate,
-                                utility=-1.0,
-                                hypothesis=cand.hypothesis,
-                                promoted=False,
-                            )
-                            entry = {
-                                "round": round_idx,
-                                "candidate_id": cand.candidate_id,
-                                "hypothesis": cand.hypothesis,
-                                "patches": [asdict(p) for p in cand.patches],
-                                "accepted": False,
-                                "reason": reason,
-                                "delta_held_in": 0.0,
-                                "delta_held_out": 0.0,
-                                "utility_score": -1.0,
-                                "fast_screen_traces": self._serialize_traces(screen_traces),
-                            }
-                            round_results.append(entry)
-                            round_history.append(
-                                {
+                            self._validate_traces(cand_manifest, failed_in_tasks, screen_traces)
+                            fixed_count = sum(1 for tr in screen_traces if tr.passed)
+                            if fixed_count == 0:
+                                reason = (
+                                    f"Fast-screen rejected: fixed 0/{len(failed_in_tasks)} failed held-in tasks"
+                                )
+                                print(f"      Gate Decision: REJECTED ({reason})")
+                                self.registry.record_run(
+                                    manifest=cand_manifest,
+                                    parent_version=current_manifest.version,
+                                    in_pass=current_metrics_in.pass_rate,
+                                    ho_pass=current_metrics_ho.pass_rate,
+                                    utility=-1.0,
+                                    hypothesis=cand.hypothesis,
+                                    promoted=False,
+                                )
+                                entry = {
                                     "round": round_idx,
                                     "candidate_id": cand.candidate_id,
                                     "hypothesis": cand.hypothesis,
@@ -335,27 +379,46 @@ class HarnessEvolutionEngine:
                                     "reason": reason,
                                     "delta_held_in": 0.0,
                                     "delta_held_out": 0.0,
+                                    "utility_score": -1.0,
+                                    "fast_screen_traces": self._serialize_traces(screen_traces),
                                 }
+                                round_results.append(entry)
+                                round_history.append(
+                                    {
+                                        "round": round_idx,
+                                        "candidate_id": cand.candidate_id,
+                                        "hypothesis": cand.hypothesis,
+                                        "patches": [asdict(p) for p in cand.patches],
+                                        "accepted": False,
+                                        "reason": reason,
+                                        "delta_held_in": 0.0,
+                                        "delta_held_out": 0.0,
+                                    }
+                                )
+                                continue
+                            print(
+                                f"      ✅ Stage A fixed {fixed_count}/{len(failed_in_tasks)} failed tasks! "
+                                "Proceeding to full held-in & held-out verification (reusing Stage A checkpoint)."
                             )
-                            continue
-                        print(
-                            f"      ✅ Stage A fixed {fixed_count}/{len(failed_in_tasks)} failed tasks! "
-                            "Proceeding to full held-in & held-out verification (reusing Stage A checkpoint)."
-                        )
 
-                cand_traces_in = self._run_benchmark_eval(
-                    harness=cand_manifest,
-                    tasks=split.held_in,
-                    work_base_dir=cand_runs_dir / "held_in",
-                    checkpoint_file=in_ckpt,
-                )
-                cand_traces_ho = self._run_benchmark_eval(
-                    harness=cand_manifest,
-                    tasks=split.held_out,
-                    work_base_dir=cand_runs_dir / "held_out",
-                    checkpoint_file=ho_ckpt,
-                )
+                    cand_traces_in = self._run_benchmark_eval(
+                        harness=cand_manifest,
+                        tasks=split.held_in,
+                        work_base_dir=cand_runs_dir / "held_in",
+                        checkpoint_file=in_ckpt,
+                    )
+                    cand_traces_ho = self._run_benchmark_eval(
+                        harness=cand_manifest,
+                        tasks=split.held_out,
+                        work_base_dir=cand_runs_dir / "held_out",
+                        checkpoint_file=ho_ckpt,
+                    )
+                except CandidateEvaluationError as exc:
+                    reject_candidate(cand, str(exc))
+                    continue
 
+                self._validate_traces(cand_manifest, split.held_in, cand_traces_in)
+                self._validate_traces(cand_manifest, split.held_out, cand_traces_ho)
                 metrics_cand_in = EvaluationMetrics.from_traces(cand_traces_in)
                 metrics_cand_ho = EvaluationMetrics.from_traces(cand_traces_ho)
 
@@ -370,14 +433,14 @@ class HarnessEvolutionEngine:
                 print(f"      Held-out: {metrics_cand_ho.pass_rate:.1%} (Δ {gate_res.delta_held_out:+.1%})")
                 print(f"      Gate Decision: {'ACCEPTED' if gate_res.accepted else 'REJECTED'} ({gate_res.reason})")
 
-                self.registry.record_run(
+                registry_entry = self.registry.record_run(
                     manifest=cand_manifest,
                     parent_version=current_manifest.version,
                     in_pass=metrics_cand_in.pass_rate,
                     ho_pass=metrics_cand_ho.pass_rate,
                     utility=gate_res.utility_score,
                     hypothesis=cand.hypothesis,
-                    promoted=gate_res.accepted,
+                    promoted=False,
                 )
 
                 entry = {
@@ -392,6 +455,9 @@ class HarnessEvolutionEngine:
                     "utility_score": gate_res.utility_score,
                     "metrics_in": self._serialize_metrics(metrics_cand_in),
                     "metrics_ho": self._serialize_metrics(metrics_cand_ho),
+                    "evaluation_identity": self.benchmark.evaluation_identity(
+                        self.agent, cand_manifest, split.held_in + split.held_out
+                    ),
                     "traces_in": self._serialize_traces(cand_traces_in),
                     "traces_ho": self._serialize_traces(cand_traces_ho),
                 }
@@ -410,7 +476,7 @@ class HarnessEvolutionEngine:
                 )
 
                 if gate_res.accepted:
-                    accepted_in_round.append((cand, cand_manifest, gate_res, cand_traces_in))
+                    accepted_in_round.append((cand, cand_manifest, gate_res, cand_traces_in, registry_entry))
 
             (reports_dir / f"round_{round_idx}_results.json").write_text(
                 json.dumps(round_results, indent=2), encoding="utf-8"
@@ -418,7 +484,7 @@ class HarnessEvolutionEngine:
 
             if accepted_in_round:
                 accepted_in_round.sort(key=lambda x: x[2].utility_score, reverse=True)
-                best_cand, best_manifest, best_gate, best_traces_in = accepted_in_round[0]
+                best_cand, best_manifest, best_gate, best_traces_in, best_entry = accepted_in_round[0]
                 any_promoted = True
                 best_overall_cand = best_cand
                 best_overall_gate = best_gate
@@ -428,7 +494,9 @@ class HarnessEvolutionEngine:
                 assert best_manifest.base_dir is not None
                 shutil.copytree(best_manifest.base_dir, promoted_dir)
 
-                current_manifest = self._reload_manifest(promoted_dir)
+                current_manifest = HarnessManifest.load(promoted_dir / best_manifest.manifest_rel_path)
+                current_manifest.base_dir = promoted_dir
+                self.registry.mark_promoted(best_entry)
                 current_traces_in = best_traces_in
                 current_metrics_in = best_gate.metrics_candidate_in
                 current_metrics_ho = best_gate.metrics_candidate_ho

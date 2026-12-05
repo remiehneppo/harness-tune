@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import fnmatch
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,10 +63,28 @@ class HarnessManifest:
         "verification_policy",
     }
 
+    def skill_entries(self) -> list:
+        """Decode the manifest's skill selection without validating file paths."""
+        return self._decode_skill_entries(self.surfaces.get("skills"))
+
+    @staticmethod
+    def _decode_skill_entries(value) -> list:
+        if isinstance(value, dict):
+            value = value.get("active_skills", [])
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list):
+            return list(value)
+        raise ValueError("Manifest skills must specify paths or a list of active_skills.")
+
     @classmethod
     def _iter_surface_paths(cls, surfaces: Dict[str, Any]) -> List[str]:
         paths: List[str] = []
-        for val in surfaces.values():
+        for name, val in surfaces.items():
+            if name == "skills" and isinstance(val, dict):
+                paths.extend(path for path in cls._decode_skill_entries(val) if isinstance(path, str))
             if isinstance(val, str):
                 paths.append(val)
             elif isinstance(val, list):
@@ -125,6 +144,32 @@ class HarnessManifest:
             manifest_rel_path=manifest_rel_path,
         )
 
+    def evaluation_identity(self) -> dict:
+        def surface_files(value, include_companions=False):
+            if isinstance(value, str):
+                if not self.base_dir:
+                    return {}
+                path = self.base_dir / value
+                if include_companions and path.is_file() and path.parent != self.base_dir:
+                    path = path.parent
+                return file_digests(path)
+            if isinstance(value, (list, tuple)):
+                return [surface_files(item, include_companions) for item in value]
+            if isinstance(value, dict):
+                return {key: surface_files(item) for key, item in value.items()}
+            return {}
+
+        return {
+            "id": self.harness_id,
+            "version": self.version,
+            "model": self.model_profile.to_dict(),
+            "surfaces": self.surfaces,
+            "files": {
+                name: surface_files(value, include_companions=name == "skills")
+                for name, value in self.surfaces.items()
+            },
+        }
+
     def is_protected(self, file_path: str) -> bool:
         raw = file_path.replace("\\", "/")
         if raw.startswith("/") or Path(file_path).is_absolute():
@@ -133,7 +178,9 @@ class HarnessManifest:
         if ".." in parts:
             return True
         normalized = "/".join(parts)
-        for pattern in self.immutable_boundaries:
+        for pattern in [
+            "secrets/**", "auth/**", "billing/**", "sandbox/**", *self.immutable_boundaries
+        ]:
             if fnmatch.fnmatch(normalized, pattern) or fnmatch.fnmatch(normalized, f"*/{pattern}"):
                 return True
         return False
@@ -151,3 +198,10 @@ class HarnessManifest:
         }
         with open(target, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+
+def file_digests(path: Path) -> dict[str, str]:
+    files = sorted(path.rglob("*")) if path.is_dir() else [path]
+    return {
+        str(file.relative_to(path)) if file != path else ".": hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in files if file.is_file()
+    }

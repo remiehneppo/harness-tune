@@ -90,12 +90,19 @@ class RegressionGate:
             - self.w_latency * delta_lat_overall
         )
 
-        # Gate Condition:
-        # Delta_in >= -margin AND Delta_ho >= -margin AND at least one improved
-        if delta_ho < -self.non_regression_margin:
+        incomplete_held_out = (
+            baseline_ho.total_runs <= 0
+            or baseline_ho.total_runs != candidate_ho.total_runs
+        )
+        if incomplete_held_out or not delta_ho >= 0:
+            reason = (
+                "Held-out evidence is empty or incomplete"
+                if incomplete_held_out
+                else f"Held-out regression detected: delta_ho={delta_ho:.1%}"
+            )
             return GateResult(
                 accepted=False,
-                reason=f"Held-out regression detected: delta_ho={delta_ho:.1%} < -{self.non_regression_margin:.1%}",
+                reason=reason,
                 delta_held_in=delta_in,
                 delta_held_out=delta_ho,
                 utility_score=utility,

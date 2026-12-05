@@ -14,8 +14,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from harness_tune.agents.base import AbstractCodingAgent
 from harness_tune.agents.pi_agent import PiCodingAgent
-from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkSplit, BenchmarkTask
-from harness_tune.core.manifest import HarnessManifest
+from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkSplit, BenchmarkTask, stable_digest
+from harness_tune.core.manifest import HarnessManifest, file_digests
 from harness_tune.core.fault_localizer import extract_verifier_signal
 from harness_tune.core.trace import ExecutionTrace, StepTrace, ToolCallRecord
 
@@ -240,7 +240,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             )
         return self.dataset_dir
 
-    def discover_tasks(self) -> List[BenchmarkTask]:
+    def discover_tasks(self, *, apply_selection: bool = True) -> List[BenchmarkTask]:
         root = self.ensure_dataset()
         search_root = root / "tasks" if (root / "tasks").is_dir() else root
         candidates = sorted(search_root.glob("*/task.toml"), key=lambda p: p.parent.name)
@@ -260,7 +260,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             agent_sec = parsed.get("agent", {}) if isinstance(parsed.get("agent"), dict) else {}
 
             task_id = task_dir.name
-            if self.task_ids is not None and task_id not in self.task_ids:
+            if apply_selection and self.task_ids is not None and task_id not in self.task_ids:
                 continue
 
             tasks.append(
@@ -283,13 +283,13 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                 )
             )
 
-        if self.limit is not None and self.limit >= 0:
+        if apply_selection and self.limit is not None and self.limit >= 0:
             tasks = tasks[: self.limit]
         return tasks
 
     def get_split(self) -> BenchmarkSplit:
-        tasks = self.discover_tasks()
-        # Deterministic stratified split by (category, difficulty, task_id)
+        tasks = self.discover_tasks(apply_selection=False)
+        # Reserve audit tasks before selection so smoke runs cannot expose them.
         ordered = sorted(
             tasks,
             key=lambda t: (
@@ -298,14 +298,29 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                 t.task_id,
             ),
         )
+        audit = ordered[4::5]
+        audit_ids = {task.task_id for task in audit}
+        selected = [task for task in tasks if self.task_ids is None or task.task_id in self.task_ids]
+        if self.limit is not None and self.limit >= 0:
+            selected = selected[:self.limit]
+        selected_ids = {task.task_id for task in selected}
+        audit = [task for task in audit if task.task_id in selected_ids]
+        eligible_ids = selected_ids - audit_ids
+        ordered = [task for task in ordered if task.task_id in eligible_ids]
         if len(ordered) <= 1:
-            return BenchmarkSplit(held_in=ordered, held_out=[])
+            return BenchmarkSplit(held_in=ordered, held_out=[], untouched_audit=audit)
         held_in = [t for idx, t in enumerate(ordered) if idx % 2 == 1]
         held_out = [t for idx, t in enumerate(ordered) if idx % 2 == 0]
-        return BenchmarkSplit(held_in=held_in, held_out=held_out)
+        return BenchmarkSplit(held_in=held_in, held_out=held_out, untouched_audit=audit)
+
+    def task_identity(self, task: BenchmarkTask) -> dict:
+        return {
+            "task": super().task_identity(task),
+            "files": file_digests(Path(task.metadata["task_dir"])),
+        }
 
     @staticmethod
-    def _load_checkpoint(checkpoint_file: Path) -> Dict[str, ExecutionTrace]:
+    def _load_checkpoint(checkpoint_file: Path, identities: Optional[Dict[str, str]] = None) -> Dict[str, ExecutionTrace]:
         completed: Dict[str, ExecutionTrace] = {}
         if not checkpoint_file.exists():
             return completed
@@ -316,16 +331,24 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             try:
                 data = json.loads(line)
                 trace = trace_from_dict(data)
+                if trace.error_summary and trace.error_summary.startswith("Docker task execution error:"):
+                    continue
+                if identities is not None and (
+                    trace.task_id not in identities or data.get("evaluation_identity") != identities[trace.task_id]
+                ):
+                    continue
                 completed[trace.task_id] = trace
             except Exception:
                 continue
         return completed
 
     @staticmethod
-    def _append_checkpoint(checkpoint_file: Path, trace: ExecutionTrace) -> None:
+    def _append_checkpoint(checkpoint_file: Path, trace: ExecutionTrace, identity: Optional[str] = None) -> None:
         checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
         with open(checkpoint_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(asdict(trace), ensure_ascii=False) + "\n")
+            payload = asdict(trace)
+            payload["evaluation_identity"] = identity
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
             f.flush()
 
     def _ensure_docker_image(self, task: BenchmarkTask) -> Tuple[str, bool]:
@@ -378,7 +401,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
         node_bin: Path,
         pi_release_dir: Path,
         tmp_agent_dir: Path,
-        harness_base_dir: Path,
+        harness: HarnessManifest,
         user_profile_paths: Optional[Dict[str, Any]] = None,
     ) -> str:
         cid_name = f"harness_tb2_{task.task_id[:32]}_{uuid.uuid4().hex[:8]}"
@@ -404,9 +427,21 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             f"{pi_release_dir}:/opt/harness_pi/release:ro",
             "-v",
             f"{tmp_agent_dir}:/opt/harness_pi/agent_ro:ro",
-            "-v",
-            f"{harness_base_dir}:/opt/harness_pi/harness:ro",
         ]
+        if harness.base_dir:
+            skill_mounts = {}
+            for entry in PiCodingAgent._resolve_skill_rel_paths(harness):
+                relative = Path(entry)
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ValueError(f"Harness skill must be inside the harness: {entry}")
+                local_path = harness.base_dir / relative
+                if not local_path.resolve().is_relative_to(harness.base_dir.resolve()):
+                    raise ValueError(f"Harness skill must be inside the harness: {entry}")
+                mount_path = relative.parent if relative.parent != Path(".") else relative
+                skill_mounts[mount_path] = harness.base_dir / mount_path
+            for mount_path, local_path in skill_mounts.items():
+                base_flags.extend(["-v", f"{local_path}:/opt/harness_pi/harness/{mount_path}:ro"])
+
         if user_profile_paths:
             if user_profile_paths.get("git_dir"):
                 base_flags.extend(["-v", f"{user_profile_paths['git_dir']}:/opt/harness_pi/user_git:ro"])
@@ -458,7 +493,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             timeout=30,
         )
         if prep.returncode != 0:
-            return False, f"Verifier mkdir failed: {prep.stderr.strip()}"
+            raise RuntimeError(f"Verifier mkdir failed: {prep.stderr.strip()}")
 
         cp_proc = subprocess.run(
             ["docker", "cp", f"{str(tests_dir).rstrip('/')}/.", f"{cid}:/tests/"],
@@ -469,7 +504,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             timeout=60,
         )
         if cp_proc.returncode != 0:
-            return False, f"Verifier docker cp failed: {cp_proc.stderr.strip()}"
+            raise RuntimeError(f"Verifier docker cp failed: {cp_proc.stderr.strip()}")
 
         try:
             ver_proc = subprocess.run(
@@ -482,8 +517,10 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             )
             ver_rc = ver_proc.returncode
             ver_out = (ver_proc.stdout + "\n" + ver_proc.stderr).strip()
-        except subprocess.TimeoutExpired:
-            return False, f"Verifier script /tests/test.sh timed out after {verifier_timeout_sec}s"
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Verifier timed out after {verifier_timeout_sec}s") from exc
+        if ver_rc in (125, 126, 127) and ver_proc.stderr.startswith(("Error response from daemon", "OCI runtime")):
+            raise RuntimeError(f"Docker verifier execution failed: {ver_proc.stderr.strip()}")
 
         reward_proc = subprocess.run(
             ["docker", "exec", cid, "cat", "/logs/verifier/reward.txt"],
@@ -524,7 +561,12 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
         base.mkdir(parents=True, exist_ok=True)
         ckpt_path = Path(checkpoint_file).resolve() if checkpoint_file else (base / "checkpoint.jsonl")
 
-        completed_map = self._load_checkpoint(ckpt_path)
+        evaluation_context = self.evaluation_identity(agent, harness, [])
+        identities = {
+            task.task_id: stable_digest([evaluation_context, self.task_identity(task)])
+            for task in tasks
+        }
+        completed_map = self._load_checkpoint(ckpt_path, identities)
         total = len(tasks)
         if completed_map:
             resumed = sum(1 for t in tasks if t.task_id in completed_map)
@@ -580,7 +622,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                     node_bin=node_bin,
                     pi_release_dir=pi_release_dir,
                     tmp_agent_dir=tmp_agent_dir,
-                    harness_base_dir=harness.base_dir.resolve(),
+                    harness=harness,
                     user_profile_paths=user_profile_paths,
                 )
 
@@ -606,17 +648,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                     tail = sig.splitlines()[0] if sig else (ver_out.splitlines()[-1] if ver_out else "Verifier failed")
                     trace.error_summary = f"TB2 verifier failed: {tail[:200]}"
             except Exception as ex:
-                trace = ExecutionTrace(
-                    task_id=task.task_id,
-                    harness_id=harness.harness_id,
-                    model_name=harness.model_profile.model_name,
-                    passed=False,
-                    steps=[],
-                    total_tokens=0,
-                    total_latency_ms=(time.time() - task_start) * 1000.0,
-                    error_summary=f"Docker task execution error: {ex}",
-                    verifier_output=None,
-                )
+                raise RuntimeError(f"Docker task execution error for {task.task_id}: {ex}") from ex
             finally:
                 if cid:
                     subprocess.run(
@@ -629,7 +661,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                 if image:
                     self._maybe_prune_image(image, created_for_task)
 
-            self._append_checkpoint(ckpt_path, trace)
+            self._append_checkpoint(ckpt_path, trace, identities[task.task_id])
             completed_map[task.task_id] = trace
             done_so_far += 1
             if trace.passed:

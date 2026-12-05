@@ -68,6 +68,10 @@ class HarnessRegistry:
         self._save_lineage()
         return node
 
+    def mark_promoted(self, node: LineageNode) -> None:
+        node.promoted = True
+        self._save_lineage()
+
     def get_latest_promoted(self) -> Optional[LineageNode]:
         for node in reversed(self.history):
             if node.promoted:

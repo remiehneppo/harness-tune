@@ -4,10 +4,11 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import subprocess
 import sys
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional
 
 from harness_tune.core.agy_client import AgyCliClient, DEFAULT_AGY_MODEL
 from harness_tune.core.manifest import HarnessManifest
@@ -15,6 +16,8 @@ from harness_tune.core.proposer import DedicatedProposer
 from harness_tune.core.regression_gate import EvaluationMetrics
 from harness_tune.core.trace import ExecutionTrace
 from harness_tune.agents.pi_agent import PiCodingAgent
+from harness_tune.agents.pi_daily import DailyPiAgent, DailyProfileParityError
+from harness_tune.benchmarks.pi_daily import DailyPiBenchmark
 from harness_tune.benchmarks.terminal_bench import TerminalBenchAdapter
 from harness_tune.benchmarks.terminal_bench2_docker import (
     TerminalBench2DockerAdapter,
@@ -27,6 +30,8 @@ BENCHMARK_CHOICES = ["terminal_bench", "terminal_bench_2_full", "swe_bench"]
 
 
 def _add_shared_benchmark_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--pi-profile", choices=["daily"], help="Evaluate the active local Pi profile.")
+    p.add_argument("--pi-mcp-config", type=Path, help="Daily evaluation MCP allowlist in JSON.")
     p.add_argument(
         "--benchmark",
         type=str,
@@ -156,6 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("--provider", type=str, default=None, help="Override model provider (e.g. local)")
     bench_parser.add_argument("--thinking", type=str, default=None, help="Override Pi thinking level")
     _add_shared_benchmark_args(bench_parser)
+    bench_parser.add_argument("--audit", action="store_true", help="Evaluate only the reserved audit split")
     bench_parser.add_argument(
         "--output-dir",
         type=str,
@@ -181,12 +187,12 @@ def _build_benchmark(args: argparse.Namespace):
     return SWEBenchAdapter()
 
 
-def _load_precomputed_baseline(path_str: str) -> Dict[str, List[ExecutionTrace]]:
+def _load_precomputed_baseline(path_str: str) -> tuple[dict[str, list[ExecutionTrace]], str]:
     raw = json.loads(Path(path_str).resolve().read_text(encoding="utf-8"))
     return {
         "held_in": [trace_from_dict(item) for item in raw.get("held_in", [])],
         "held_out": [trace_from_dict(item) for item in raw.get("held_out", [])],
-    }
+    }, raw.get("evaluation_identity", "")
 
 
 def main() -> int:
@@ -199,6 +205,38 @@ def main() -> int:
         return 1
 
     manifest = HarnessManifest.load(manifest_path)
+    if args.pi_mcp_config and not args.pi_profile:
+        parser.error("--pi-mcp-config requires --pi-profile daily")
+    if args.pi_profile == "daily":
+        if args.benchmark != "terminal_bench" or args.agent_mode != "real":
+            parser.error("--pi-profile daily requires terminal_bench and --agent-mode real")
+        if any((args.target_model, args.provider, args.thinking, args.user_profile, args.skills_dir)):
+            parser.error("--pi-profile daily uses the active Pi settings and discovery paths")
+        try:
+            with tempfile.TemporaryDirectory(prefix="harness-pi-daily-") as temp:
+                root = Path(temp)
+                report_dir = Path(args.output_dir).resolve()
+                try:
+                    agent = DailyPiAgent(manifest, root, args.pi_mcp_config)
+                except DailyProfileParityError as exc:
+                    report_dir.mkdir(parents=True, exist_ok=True)
+                    (report_dir / "pi_profile_parity.json").write_text(
+                        json.dumps({"equivalent": False, "tasks": {}, "error": str(exc)}, indent=2),
+                        encoding="utf-8",
+                    )
+                    raise
+                benchmark = DailyPiBenchmark(
+                    tasks_file=args.dataset_path, timeout_sec=args.timeout, root=root,
+                    report_dir=report_dir,
+                    task_ids=[item.strip() for item in args.task_ids.split(",")] if args.task_ids else None, limit=args.limit,
+                )
+                split = benchmark.get_split()
+                tasks = split.untouched_audit if getattr(args, "audit", False) else split.held_in + split.held_out
+                benchmark.prepare(agent, tasks)
+                return _execute(args, manifest, agent, benchmark)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(f"Daily Pi evaluation failed: {exc}", file=sys.stderr)
+            return 1
     if getattr(args, "target_model", None):
         manifest.model_profile.model_name = args.target_model
     if getattr(args, "provider", None):
@@ -213,8 +251,10 @@ def main() -> int:
         use_user_profile=args.user_profile,
         user_skills_dir=args.skills_dir,
     )
-    benchmark = _build_benchmark(args)
+    return _execute(args, manifest, agent, _build_benchmark(args))
 
+
+def _execute(args, manifest, agent, benchmark) -> int:
     if args.command == "optimize":
         llm_caller = None
         if args.orchestrator == "agy":
@@ -228,6 +268,7 @@ def main() -> int:
             proposer_model_name=args.proposer_model,
             llm_caller=llm_caller,
             allow_heuristic_fallback=args.allow_heuristic_fallback,
+            daily_profile=args.pi_profile == "daily",
         )
         engine = HarnessEvolutionEngine(
             agent=agent,
@@ -236,16 +277,17 @@ def main() -> int:
             output_dir=args.output_dir,
         )
 
-        precomputed = (
+        precomputed, identity = (
             _load_precomputed_baseline(args.baseline_traces)
             if getattr(args, "baseline_traces", None)
-            else None
+            else (None, None)
         )
         result = engine.run_optimization_cycle(
             baseline_manifest=manifest,
             max_proposals=args.max_proposals,
             max_rounds=args.rounds,
             precomputed_baseline=precomputed,
+            precomputed_identity=identity,
             fast_screen_failed_only=args.fast_screen,
         )
         return 0 if result["status"] in ("promoted", "perfect_baseline") else 2
@@ -281,6 +323,20 @@ def main() -> int:
                 work_base_dir=str(out_dir / subdir),
             )
 
+        if args.audit:
+            if not split.untouched_audit:
+                raise ValueError("This benchmark selection has no reserved audit tasks.")
+            audit_traces = _eval(split.untouched_audit, "untouched_audit")
+            (out_dir / "audit_traces.json").write_text(
+                json.dumps({
+                    "evaluation_identity": benchmark.evaluation_identity(agent, manifest, split.untouched_audit),
+                    "traces": [asdict(trace) for trace in audit_traces],
+                    "metrics": asdict(EvaluationMetrics.from_traces(audit_traces)),
+                }, indent=2),
+                encoding="utf-8",
+            )
+            return 0
+
         traces_in = _eval(split.held_in, "held_in")
         traces_ho = _eval(split.held_out, "held_out")
         all_traces = traces_in + traces_ho
@@ -292,6 +348,9 @@ def main() -> int:
         (out_dir / "baseline_traces.json").write_text(
             json.dumps(
                 {
+                    "evaluation_identity": benchmark.evaluation_identity(
+                        agent, manifest, split.held_in + split.held_out
+                    ),
                     "held_in": [asdict(t) for t in traces_in],
                     "held_out": [asdict(t) for t in traces_ho],
                     "metrics_in": asdict(metrics_in),

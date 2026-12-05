@@ -1,9 +1,11 @@
 """Unit tests for TerminalBench2DockerAdapter, checkpointing, TOML parsing, and baseline reuse."""
 
+from dataclasses import replace
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from harness_tune.agents.base import AbstractCodingAgent
 from harness_tune.agents.pi_agent import PiCodingAgent
@@ -89,8 +91,14 @@ class TestTerminalBench2Docker(unittest.TestCase):
 
             adapter = TerminalBench2DockerAdapter(dataset_dir=root, auto_clone=False)
             split = adapter.get_split()
-            self.assertEqual(len(split.held_in), 3)
+            self.assertEqual(len(split.held_in), 2)
             self.assertEqual(len(split.held_out), 3)
+            self.assertEqual(len(split.untouched_audit), 1)
+            audit_id = split.untouched_audit[0].task_id
+            adapter.task_ids = [audit_id]
+            filtered = adapter.get_split()
+            self.assertEqual([task.task_id for task in filtered.untouched_audit], [audit_id])
+            self.assertEqual(filtered.held_in + filtered.held_out, [])
             self.assertEqual(
                 {t.task_id for t in split.held_in} & {t.task_id for t in split.held_out},
                 set(),
@@ -110,6 +118,20 @@ class TestTerminalBench2Docker(unittest.TestCase):
             self.assertEqual(loaded["task_a"].total_tokens, 123)
             self.assertFalse(loaded["task_b"].passed)
             self.assertEqual(loaded["task_b"].error_summary, "boom")
+
+    def test_checkpoint_rejects_stale_or_infrastructure_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checkpoint.jsonl"
+            trace = ExecutionTrace("task", "harness", "model", True)
+            TerminalBench2DockerAdapter._append_checkpoint(path, trace, "old")
+            self.assertEqual(TerminalBench2DockerAdapter._load_checkpoint(path, {"task": "new"}), {})
+            self.assertEqual(TerminalBench2DockerAdapter._load_checkpoint(path, {"task": "old"}), {"task": trace})
+
+            failed = ExecutionTrace(
+                "task", "harness", "model", False, error_summary="Docker task execution error: unavailable"
+            )
+            TerminalBench2DockerAdapter._append_checkpoint(path, failed, "new")
+            self.assertEqual(TerminalBench2DockerAdapter._load_checkpoint(path, {"task": "new"}), {})
 
     def test_isolated_container_models_json_has_no_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -184,6 +206,7 @@ class TestTerminalBench2Docker(unittest.TestCase):
                             harness_id=harness.harness_id,
                             model_name="arex-2",
                             passed=passed,
+                            total_tokens=1000 if harness.harness_id.endswith("_second") else 0,
                             error_summary=None if passed else "bash: x: command not found",
                         )
                     )
@@ -234,12 +257,37 @@ class TestTerminalBench2Docker(unittest.TestCase):
             bench = _CountingBenchmark()
             proposer = DedicatedProposer(proposer_model_name="heuristic")
             engine = HarnessEvolutionEngine(_DummyAgent(), bench, proposer, o_tmp)
-            res = engine.run_optimization_cycle(
-                baseline_manifest=manifest,
-                max_proposals=1,
-                precomputed_baseline=precomputed,
-                fast_screen_failed_only=True,
+            identity = bench.evaluation_identity(
+                engine.agent, manifest, bench.split.held_in + bench.split.held_out
             )
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                engine.run_optimization_cycle(
+                    baseline_manifest=manifest,
+                    precomputed_baseline=precomputed,
+                    precomputed_identity="stale",
+                )
+
+            original_propose = proposer.propose
+            def propose_with_duplicate(**kwargs):
+                first = original_propose(**kwargs)[0]
+                duplicate = replace(first, patches=[])
+                second = replace(first, candidate_id="second")
+                return [first, duplicate, second]
+
+            with patch.object(proposer, "propose", side_effect=propose_with_duplicate):
+                res = engine.run_optimization_cycle(
+                    baseline_manifest=manifest,
+                    max_proposals=3,
+                    precomputed_baseline=precomputed,
+                    precomputed_identity=identity,
+                    fast_screen_failed_only=True,
+                )
+            self.assertEqual(len(bench.calls), 6)
+            self.assertEqual(sum(node.promoted for node in engine.registry.history), 1)
+            self.assertEqual(
+                engine.registry.get_latest_promoted().version, res["promoted_manifest"].version
+            )
+            self.assertNotEqual(res["candidate_id"], "second")
             self.assertEqual(res["status"], "promoted")
             # First call is Stage A (only in_fail), then full held_in, then held_out (no baseline run!)
             self.assertEqual(bench.calls[0], ["in_fail"])

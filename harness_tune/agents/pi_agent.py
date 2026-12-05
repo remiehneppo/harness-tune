@@ -29,6 +29,12 @@ SAFE_COMPAT_KEYS = {
 }
 
 
+class PiProcessError(RuntimeError):
+    def __init__(self, message: str, returncode: int):
+        super().__init__(message)
+        self.returncode = returncode
+
+
 class PiNdjsonTraceParser:
     """Incremental parser for `pi --mode json` NDJSON event streams."""
 
@@ -43,6 +49,7 @@ class PiNdjsonTraceParser:
         self.early_stop_on_repeated_failure = early_stop_on_repeated_failure
 
         self.steps: List[StepTrace] = []
+        self.seen_events: set[str] = set()
         self._current_step: Optional[StepTrace] = None
         self._pending_tools: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         self.total_tokens: int = 0
@@ -88,6 +95,8 @@ class PiNdjsonTraceParser:
             return None
 
         ev_type = ev.get("type")
+        if isinstance(ev_type, str):
+            self.seen_events.add(ev_type)
 
         if ev_type == "turn_start":
             if self._current_step is not None:
@@ -421,18 +430,9 @@ class PiCodingAgent(AbstractCodingAgent):
     def _resolve_skill_rel_paths(harness: HarnessManifest) -> List[str]:
         if not harness.base_dir:
             return []
-        skills_val = harness.surfaces.get("skills")
-        entries: List[str] = []
-        if isinstance(skills_val, str):
-            entries.append(skills_val)
-        elif isinstance(skills_val, list):
-            entries.extend(str(item) for item in skills_val)
-        elif isinstance(skills_val, dict):
-            for item in skills_val.get("active_skills", []):
-                entries.append(str(item))
-
         valid_rels: List[str] = []
-        for entry in entries:
+        for item in harness.skill_entries():
+            entry = str(item)
             p = (harness.base_dir / entry).resolve()
             if p.exists() and p.is_file():
                 valid_rels.append(entry)
@@ -540,6 +540,8 @@ class PiCodingAgent(AbstractCodingAgent):
         max_steps: int,
         max_tool_errors: int,
         early_stop_on_repeated_failure: bool,
+        fail_on_infrastructure_error: bool = False,
+        required_event: Optional[str] = None,
     ) -> Tuple[List[StepTrace], bool, int, Optional[str], Optional[str]]:
         parser = PiNdjsonTraceParser(
             max_steps=max_steps,
@@ -622,6 +624,18 @@ class PiCodingAgent(AbstractCodingAgent):
         steps = parser.finalize()
         stderr_text = "".join(stderr_chunks).strip()
 
+        if fail_on_infrastructure_error and (
+            not timed_out and not early_stopped
+            and (parser.api_error or proc.returncode != 0)
+        ):
+            raise PiProcessError(
+                parser.api_error or f"Pi CLI exited with code {proc.returncode}: {stderr_text[:300]}",
+                proc.returncode,
+            )
+
+        if required_event and required_event not in parser.seen_events:
+            raise RuntimeError(f"Pi did not reach required runtime event: {required_event}")
+
         error_summary: Optional[str] = None
         if timed_out:
             error_summary = f"Pi agent execution timed out after {timeout_sec}s"
@@ -661,7 +675,7 @@ class PiCodingAgent(AbstractCodingAgent):
         tool_config = self._load_yaml_surface(harness, "tool_policy")
         skill_rels = self._resolve_skill_rel_paths(harness)
         skill_args = [
-            f"{container_harness_dir.rstrip('/')}/{rel.lstrip('./')}"
+            f"{container_harness_dir.rstrip('/')}/{Path(rel).as_posix()}"
             for rel in skill_rels
         ]
 
@@ -697,18 +711,8 @@ class PiCodingAgent(AbstractCodingAgent):
             if probe_sys.returncode == 0 and sys_node:
                 node_exec = sys_node
             else:
-                duration = (time.time() - start_time) * 1000.0
-                return ExecutionTrace(
-                    task_id=task_id,
-                    harness_id=harness.harness_id,
-                    model_name=harness.model_profile.model_name,
-                    passed=False,
-                    steps=[],
-                    total_tokens=0,
-                    total_latency_ms=duration,
-                    error_summary=(
-                        f"Bundled node failed ({probe_bundled.stderr.strip()}) and no system node found in container."
-                    ),
+                raise RuntimeError(
+                    f"Bundled node failed ({probe_bundled.stderr.strip()}) and no system node found in container."
                 )
 
         # Copy read-only agent config into writable /tmp/pi_agent inside container
@@ -737,17 +741,7 @@ class PiCodingAgent(AbstractCodingAgent):
             timeout=15,
         )
         if prep.returncode != 0:
-            duration = (time.time() - start_time) * 1000.0
-            return ExecutionTrace(
-                task_id=task_id,
-                harness_id=harness.harness_id,
-                model_name=harness.model_profile.model_name,
-                passed=False,
-                steps=[],
-                total_tokens=0,
-                total_latency_ms=duration,
-                error_summary=f"Failed to prepare container /tmp/pi_agent: {prep.stderr.strip()}",
-            )
+            raise RuntimeError(f"Failed to prepare container /tmp/pi_agent: {prep.stderr.strip()}")
 
         skill_dirs: List[str] = []
         if effective_user_profile:
@@ -789,24 +783,16 @@ class PiCodingAgent(AbstractCodingAgent):
             *pi_flags,
         ]
 
-        try:
-            steps, passed, total_tokens, verifier_output, error_summary = self._run_real_pi_json(
-                cmd=cmd,
-                workspace=None,
-                env=None,
-                timeout_sec=timeout_sec,
-                max_steps=max_steps,
-                max_tool_errors=max_tool_errors,
-                early_stop_on_repeated_failure=early_stop,
-            )
-        except Exception as ex:
-            steps, passed, total_tokens, verifier_output, error_summary = (
-                [],
-                False,
-                0,
-                None,
-                str(ex),
-            )
+        steps, passed, total_tokens, verifier_output, error_summary = self._run_real_pi_json(
+            cmd=cmd,
+            workspace=None,
+            env=None,
+            timeout_sec=timeout_sec,
+            max_steps=max_steps,
+            max_tool_errors=max_tool_errors,
+            early_stop_on_repeated_failure=early_stop,
+            fail_on_infrastructure_error=True,
+        )
 
         duration = (time.time() - start_time) * 1000.0
         return ExecutionTrace(

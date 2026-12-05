@@ -65,7 +65,7 @@ python3 -m harness_tune.cli benchmark \
   --output-dir ./tb2_user_20_baseline
 ```
 
-### Bước 1b: Hoặc chạy Baseline Full 89 task Docker (có checkpoint/resume)
+### Bước 1b: Chạy baseline Docker trên held-in và held-out (có checkpoint/resume)
 ```bash
 python3 -m harness_tune.cli benchmark \
   --manifest templates/pi_agent_harness/configs/harness_arex2.manifest.json \
@@ -99,6 +99,15 @@ python3 -m harness_tune.cli optimize \
   --output-dir ./tb2_full_optimized
 ```
 
+Baseline và checkpoint cũ thiếu định danh đầu vào cần được tạo lại. Nếu đổi model,
+manifest, task hoặc cấu hình benchmark, chạy lại baseline trước khi dùng `--baseline-traces`.
+
+Bộ Docker dành khoảng 20% task cho audit trước khi áp dụng `--limit` và `--task-ids`.
+Để chạy phần này riêng, thêm `--audit` vào lệnh `benchmark` và dùng output directory riêng.
+Kết quả audit được ghi vào `audit_traces.json`. Evaluator quản lý `verification_policy`
+và giữ ngưỡng held-out ở `Δp_ho ≥ 0`. Candidate thay đổi cách agent tự kiểm tra qua
+các surface như system prompt.
+
 ### Chạy nhanh bộ nhẹ (`terminal_bench`, 6 task)
 ```bash
 python3 -m harness_tune.cli optimize \
@@ -128,3 +137,79 @@ python3 -m harness_tune.cli optimize \
   ```bash
   shopt -s globstar && python3 -m py_compile harness_tune/**/*.py tests/*.py
   ```
+
+## Benchmark profile Pi hằng ngày
+
+`benchmark` và `optimize` nhận `--pi-profile daily` với `terminal_bench` và Pi thật.
+Chế độ này dùng executable `pi` hiện hành cùng provider, model và thinking level
+trong settings Pi. Model phải có endpoint loopback trong `models.json`. Chế độ
+này kiểm tra cấu hình gốc trước khi tạo snapshot và dừng nếu gặp tùy chọn
+ảnh hưởng hành vi mà snapshot không thể giữ nguyên, ví dụ `shellCommandPrefix`
+hoặc custom model headers. Cần `bubblewrap` và bản cài Pi có SDK runtime đi kèm.
+
+Ví dụ manifest tối thiểu trong thư mục harness riêng, với file `append.md` rỗng
+đặt cạnh manifest:
+
+```json
+{
+  "harness_id": "daily-pi",
+  "version": "1.0.0",
+  "model_profile": {},
+  "surfaces": { "system_prompt": "append.md" }
+}
+```
+
+```bash
+python3 -m harness_tune.cli benchmark \
+  --pi-profile daily --manifest ./daily-harness/manifest.json \
+  --dataset-path ./tasks.json --output-dir ./daily-benchmark
+
+python3 -m harness_tune.cli optimize \
+  --pi-profile daily --manifest ./daily-harness/manifest.json \
+  --dataset-path ./tasks.json --output-dir ./daily-optimization \
+  --baseline-traces ./daily-benchmark/baseline_traces.json \
+  --orchestrator heuristic
+```
+
+Bỏ `--dataset-path` để dùng sáu task nhẹ có sẵn. Dataset tùy chỉnh dùng
+`setup_files` hoặc `workspace_template` để dựng fixture và
+`verification_script` để chấm. Mỗi task cần một verifier. Đường dẫn fixture
+tương đối tính từ file dataset. Dùng `metadata.split` để chỉ định
+`held_in` và `held_out`, hoặc để adapter tự chia đôi danh sách task.
+Các lệnh setup và verifier chạy trong Bubblewrap với mạng tách riêng. Pi dùng
+mạng của máy để kết nối endpoint model và MCP đã cấu hình, cùng một workspace
+mới cho mỗi task và profile chỉ đọc.
+
+Baseline dùng cơ chế dựng prompt, chọn tool và discovery của Pi. Các file
+context của task nằm trong fixture. Candidate có thể thêm nội dung vào
+`append.md`, sửa `core_tools` hoặc `use_default_tools` trong surface
+`tool_policy`, và sửa các bản sao `<skill-name>/SKILL.md` liệt kê trong
+surface `skills`. Bản sao skill trong manifest phải khớp nội dung skill
+Pi nạp từ profile ban đầu. Pi ghép chỉ dẫn candidate sau addendum hiện có
+qua `--append-system-prompt`. Các bản vá và kết quả gate có trong báo cáo
+optimization. Candidate chọn tool Pi không cung cấp sẽ bị từ chối riêng,
+sau đó optimization tiếp tục với các proposal còn lại. Baseline được chấm lại khi định danh của Pi, profile, MCP,
+manifest hoặc fixture thay đổi. Gate yêu cầu kết quả held-out đầy đủ và
+`Δp_ho ≥ 0`.
+
+MCP mặc định tắt. Để bật một số tool, truyền `--pi-mcp-config` trỏ tới JSON
+riêng của lượt đánh giá:
+
+```json
+{
+  "servers": {
+    "docs": {
+      "url": "http://127.0.0.1:9000/mcp",
+      "read_only": true,
+      "tools": ["search_docs"]
+    }
+  }
+}
+```
+
+Dùng endpoint HTTP(S) không yêu cầu credential và đã được cấu hình quyền
+chỉ đọc ở phía server. Tool phải quảng bá `readOnlyHint: true`. Pi chỉ
+đưa các tool đã chọn vào danh sách tool trực tiếp. `pi_profile_parity.json`
+ghi phiên bản, model, thinking level, tool, skill, extension, hash prompt
+thực tế và phần khác biệt do MCP đã chọn. Lượt đánh giá dừng trước khi gửi
+request tới model nếu đối chiếu profile hoặc kiểm tra MCP thất bại.

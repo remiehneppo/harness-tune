@@ -132,7 +132,7 @@ class FailureMiner:
                             symptoms=["Generated code fails basic compilation or parsing"],
                             sample_errors=[],
                             inferred_cause="Agent lacks verification phase before completing task",
-                            suggested_surface="verification_policy",
+                            suggested_surface="system_prompt",
                         )
                     clusters[cid].frequency += 1
                     if t.task_id not in clusters[cid].affected_tasks:

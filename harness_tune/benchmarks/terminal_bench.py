@@ -62,8 +62,9 @@ class TerminalBenchAdapter(AbstractBenchmark):
             loaded = self._load_tasks_from_file()
             held_in = [t for t in loaded if t.metadata.get("split") == "held_in"]
             held_out = [t for t in loaded if t.metadata.get("split") == "held_out"]
-            if held_in or held_out:
-                return BenchmarkSplit(held_in=held_in, held_out=held_out)
+            audit = [t for t in loaded if t.metadata.get("split") == "untouched_audit"]
+            if held_in or held_out or audit:
+                return BenchmarkSplit(held_in=held_in, held_out=held_out, untouched_audit=audit)
             mid = len(loaded) // 2
             return BenchmarkSplit(held_in=loaded[:mid], held_out=loaded[mid:])
 

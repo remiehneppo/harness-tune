@@ -14,6 +14,9 @@ from harness_tune.core.proposer import HarnessCandidate, DeclarativePatch
 class IsolatedPatcher:
     """Clones baseline harness into a dedicated isolated directory and applies bounded patches."""
 
+    def __init__(self, excluded_root: Path | None = None):
+        self.excluded_root = excluded_root.resolve() if excluded_root else None
+
     def materialize(
         self,
         baseline_manifest: HarnessManifest,
@@ -21,20 +24,34 @@ class IsolatedPatcher:
         output_base_dir: Path | str,
     ) -> HarnessManifest:
         output_base = Path(output_base_dir).resolve()
-        candidate_dir = output_base / f"{baseline_manifest.harness_id}_{candidate.candidate_id}"
+        directory_name = f"{baseline_manifest.harness_id}_{candidate.candidate_id}"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", directory_name) or directory_name in (".", ".."):
+            raise ValueError("Harness and candidate IDs must form a safe directory name.")
+        candidate_dir = output_base / directory_name
 
         # 1. Clean and duplicate baseline directory
-        if candidate_dir.exists():
-            shutil.rmtree(candidate_dir)
 
         source_dir = baseline_manifest.base_dir
         if not source_dir or not source_dir.exists():
             raise FileNotFoundError(f"Baseline harness directory not found: {source_dir}")
 
+        source_dir = source_dir.resolve()
+        if source_dir.is_relative_to(output_base):
+            raise ValueError("Candidate output must not contain the baseline harness.")
+
+        def ignore_output(directory: str, names: list[str]) -> set[str]:
+            return {
+                name for name in names
+                if name in {"__pycache__", ".git", ".pi"}
+                or (Path(directory) / name).resolve() in {output_base, self.excluded_root}
+            }
+
+        if candidate_dir.exists():
+            shutil.rmtree(candidate_dir)
         shutil.copytree(
             source_dir,
             candidate_dir,
-            ignore=shutil.ignore_patterns("__pycache__", ".git", ".pi"),
+            ignore=ignore_output,
         )
 
         # 2. Verify and apply each patch
@@ -42,12 +59,15 @@ class IsolatedPatcher:
             self._apply_patch(candidate_dir, baseline_manifest, patch)
 
         # 3. Save new candidate manifest in the isolated directory
-        if (candidate_dir / "configs").exists():
-            candidate_manifest_path = candidate_dir / "configs" / "harness.manifest.json"
-            manifest_rel_path = "configs/harness.manifest.json"
-        else:
-            candidate_manifest_path = candidate_dir / "harness.manifest.json"
-            manifest_rel_path = "harness.manifest.json"
+        manifest_rel_path = baseline_manifest.manifest_rel_path
+        if not manifest_rel_path:
+            manifest_rel_path = (
+                "configs/harness.manifest.json" if (candidate_dir / "configs").exists()
+                else "harness.manifest.json"
+            )
+        if baseline_manifest.is_protected(manifest_rel_path):
+            raise PermissionError(f"Candidate manifest path is protected: {manifest_rel_path}")
+        candidate_manifest_path = candidate_dir / manifest_rel_path
 
         updated_manifest = HarnessManifest(
             harness_id=f"{baseline_manifest.harness_id}_{candidate.candidate_id}",
@@ -75,15 +95,22 @@ class IsolatedPatcher:
             return False
 
         allowed_entries: List[str] = []
-        if isinstance(surface_val, str):
+        if surface == "skills":
+            entries = [str(entry) for entry in manifest.skill_entries()]
+            if isinstance(surface_val, dict):
+                if any(norm_target == self._normalize_rel(entry) for entry in entries):
+                    return True
+            else:
+                allowed_entries.extend(entries)
+        elif isinstance(surface_val, str):
             allowed_entries.append(surface_val)
         elif isinstance(surface_val, list):
             allowed_entries.extend(str(item) for item in surface_val)
-        elif isinstance(surface_val, dict):
-            if "path" in surface_val:
-                allowed_entries.append(str(surface_val["path"]))
-            if "repo_dir" in surface_val:
-                allowed_entries.append(str(surface_val["repo_dir"]))
+
+        if isinstance(surface_val, dict):
+            for key in ("path", "repo_dir"):
+                if key in surface_val:
+                    allowed_entries.append(str(surface_val[key]))
 
         for entry in allowed_entries:
             norm_entry = self._normalize_rel(entry)
@@ -123,6 +150,14 @@ class IsolatedPatcher:
             raise PermissionError(
                 f"Patch target '{rel_str}' escapes harness directory '{root_resolved}'! Denied."
             ) from exc
+
+        verification = manifest.surfaces.get("verification_policy")
+        if isinstance(verification, dict):
+            verification = verification.get("path")
+        if patch.surface == "verification_policy" or (
+            verification and target_path == (root_resolved / verification).resolve()
+        ):
+            raise PermissionError("Verification policy is controlled by the evaluator.")
 
         if not self._is_declared_surface_target(manifest, patch.surface, rel_str):
             raise PermissionError(

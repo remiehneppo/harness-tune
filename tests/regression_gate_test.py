@@ -27,9 +27,20 @@ class TestRegressionGate(unittest.TestCase):
         cand_in = EvaluationMetrics(pass_rate=0.80, total_runs=10, passed_runs=8, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01)
         cand_ho = EvaluationMetrics(pass_rate=0.40, total_runs=10, passed_runs=4, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01)
 
-        res = self.gate.evaluate(base_in, cand_in, base_ho, cand_ho)
+        res = RegressionGate(non_regression_margin=0.20).evaluate(base_in, cand_in, base_ho, cand_ho)
         self.assertFalse(res.accepted)
         self.assertIn("Held-out regression detected", res.reason)
+
+
+    def test_reject_empty_or_partial_held_out(self):
+        failed = EvaluationMetrics(0.0, 1, 0, 0, 0, 0)
+        passed = EvaluationMetrics(1.0, 1, 1, 0, 0, 0)
+        empty = EvaluationMetrics.from_traces([])
+        partial = EvaluationMetrics(1.0, 1, 1, 0, 0, 0)
+        full = EvaluationMetrics(0.5, 2, 1, 0, 0, 0)
+        for baseline, candidate in ((empty, empty), (full, partial)):
+            with self.subTest(baseline=baseline, candidate=candidate):
+                self.assertFalse(self.gate.evaluate(failed, passed, baseline, candidate).accepted)
 
 
 if __name__ == "__main__":

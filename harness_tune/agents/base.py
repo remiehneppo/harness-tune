@@ -7,6 +7,10 @@ from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.trace import ExecutionTrace
 
 
+class CandidateEvaluationError(RuntimeError):
+    """A candidate cannot be evaluated while the benchmark itself remains usable."""
+
+
 class AbstractCodingAgent(ABC):
     """Abstract interface for any coding agent being evaluated and tuned."""
 

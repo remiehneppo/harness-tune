@@ -41,11 +41,13 @@ class DedicatedProposer:
         llm_caller: Optional[Callable[[str, str], str]] = None,
         allow_heuristic_fallback: bool = True,
         use_fault_localization: bool = True,
+        daily_profile: bool = False,
     ):
         self.proposer_model_name = proposer_model_name
         self.llm_caller = llm_caller
         self.allow_heuristic_fallback = allow_heuristic_fallback
         self.use_fault_localization = use_fault_localization
+        self.daily_profile = daily_profile
         self.last_prompt: Optional[str] = None
         self.last_raw_response: Optional[str] = None
         self.last_diagnosis: Optional[str] = None
@@ -89,6 +91,24 @@ class DedicatedProposer:
                     f"   ⚠️ Orchestrator proposer failed ({ex}); falling back to heuristic proposer."
                 )
 
+        if self.daily_profile:
+            prompt = manifest.surfaces.get("system_prompt")
+            if isinstance(prompt, dict):
+                prompt = prompt["path"]
+            if not prompt or not evidence.clusters or max_proposals < 1:
+                return []
+            return [HarnessCandidate(
+                candidate_id="cand_daily_verify",
+                target_model=manifest.model_profile.model_name,
+                hypothesis="A final verification step catches incomplete fixture changes.",
+                evidence_cluster=evidence.clusters[0].cluster_id,
+                patches=[DeclarativePatch(
+                    surface="system_prompt", target_file=prompt, operation="append_content",
+                    path="", value="Before finishing, run a focused check of the requested outcome "
+                                   "in the task workspace. Use its output to fix any remaining discrepancy.",
+                )],
+                expected_gain="improve_task_completion",
+            )]
         return self._propose_heuristic(manifest, evidence, max_proposals)
 
     def _propose_heuristic(
@@ -100,7 +120,7 @@ class DedicatedProposer:
         candidates: List[HarnessCandidate] = []
 
         for idx, cluster in enumerate(evidence.clusters[:max_proposals]):
-            cid = f"cand_{manifest.model_profile.model_name.replace('-', '_')}_{idx + 1}"
+            cid = f"cand_{re.sub(r'[^A-Za-z0-9_]', '_', manifest.model_profile.model_name)}_{idx + 1}"
 
             if cluster.cluster_id == "FC_TOOL_LOOP":
                 candidates.append(
@@ -165,13 +185,6 @@ class DedicatedProposer:
                         evidence_cluster=cluster.cluster_id,
                         patches=[
                             DeclarativePatch(
-                                surface="verification_policy",
-                                target_file=manifest.surfaces.get("verification_policy", "configs/verification.yaml"),
-                                operation="replace_key",
-                                path="non_regression_margin",
-                                value=0.0,
-                            ),
-                            DeclarativePatch(
                                 surface="system_prompt",
                                 target_file=manifest.surfaces.get("system_prompt", "prompts/system.md"),
                                 operation="append_rule",
@@ -224,13 +237,6 @@ class DedicatedProposer:
                                 operation="append_rule",
                                 path="Acceptance Verification",
                                 value="Review all task success criteria, write tests to assert behavior, and verify script execution before completing.",
-                            ),
-                            DeclarativePatch(
-                                surface="verification_policy",
-                                target_file=manifest.surfaces.get("verification_policy", "configs/verification.yaml"),
-                                operation="replace_key",
-                                path="verifier_type",
-                                value="deterministic",
                             ),
                         ],
                         expected_gain="improve_task_completion",
@@ -299,6 +305,20 @@ class DedicatedProposer:
         traces: Optional[List[ExecutionTrace]] = None,
         history: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
+        editable_surfaces = {
+            name: path for name, path in manifest.surfaces.items() if name != "verification_policy"
+        }
+        daily_constraints = ""
+        if self.daily_profile:
+            editable_surfaces = {name: path for name, path in editable_surfaces.items()
+                                 if name in {"system_prompt", "tool_policy", "skills"}}
+            daily_constraints = (
+                "Daily Pi constraints: system_prompt accepts append_content only. "
+                "The appended text becomes --append-system-prompt. "
+                "Tool policy may change only core_tools or use_default_tools. "
+                "The skills surface may change only the listed SKILL.md copies. "
+                "Keep the detected Pi model, MCP selection, runtime and verifier fixed.\n\n"
+            )
         history_block = (
             json.dumps(history[-6:], indent=2, ensure_ascii=False)
             if history
@@ -329,8 +349,9 @@ class DedicatedProposer:
             f"- Agent: Pi Coding Agent (`pi` CLI)\n"
             f"- Model: {manifest.model_profile.model_name} (provider: {manifest.model_profile.provider}, "
             f"thinking_level: {manifest.model_profile.thinking_level or 'default'})\n\n"
+            f"{daily_constraints}"
             "ALLOWED EDITABLE SURFACES (relative target_file paths MUST match these exact paths):\n"
-            f"{json.dumps(manifest.surfaces, indent=2)}\n\n"
+            f"{json.dumps(editable_surfaces, indent=2)}\n\n"
             f"IMMUTABLE BOUNDARIES (NEVER touch): {manifest.immutable_boundaries}\n\n"
             "HELD-IN FAILURE EVIDENCE:\n"
             f"{evidence.summary()}\n\n"
@@ -343,7 +364,7 @@ class DedicatedProposer:
             "- Prefer surgical patches on the isolated suspect surfaces/sections (`delete_section`, `replace_section`, `append_rule`, `replace_key`) instead of rewriting unrelated non-suspect sections.\n"
             "- Do NOT hardcode task-specific answers or task filenames into the harness.\n"
             "- Allowed patch operations:\n"
-            "  * For `.yaml` files (`runtime_policy`, `tool_policy`, `verification_policy`): `replace_key` (path is YAML key or `parent/child`) or `replace_content`.\n"
+            "  * For `.yaml` files (`runtime_policy`, `tool_policy`): `replace_key` (path is YAML key or `parent/child`) or `replace_content`.\n"
             "  * For `.md` files (`system_prompt`, `skills`): `replace_section` (path is heading title), `delete_section` (path is heading title), `append_rule` (path is section heading, value is bullet rule text), `append_content`, or `replace_content`.\n\n"
             "REQUIRED JSON OUTPUT FORMAT:\n"
             "{\n"
