@@ -110,6 +110,7 @@ class DailyPiBenchmark(TerminalBenchAdapter):
             workspace = Path(tempfile.mkdtemp(prefix=f"run_{task.task_id}_", dir=base))
             shutil.copytree(self.fixtures[task.task_id], workspace, dirs_exist_ok=True, symlinks=True)
             trace = agent.run_task(task.task_id, task.instruction, str(workspace), harness, task.timeout_sec)
+            trace.verifier_status = "not_run"
             if trace.passed:
                 try:
                     result = subprocess.run(
@@ -117,12 +118,14 @@ class DailyPiBenchmark(TerminalBenchAdapter):
                         env={}, text=True, capture_output=True, timeout=30,
                     )
                     trace.passed = result.returncode == 0
+                    trace.verifier_status = "passed" if trace.passed else "failed"
                     detail = (result.stderr or result.stdout).strip()
                     trace.verifier_output = detail or f"Verifier exit code {result.returncode}"
                     if not trace.passed:
                         trace.error_summary = f"Verifier failed: {trace.verifier_output[:200]}"
                 except subprocess.TimeoutExpired:
                     trace.passed = False
+                    trace.verifier_status = "error"
                     trace.error_summary = "Daily fixture verifier timed out."
                     trace.verifier_output = trace.error_summary
             traces.append(trace)

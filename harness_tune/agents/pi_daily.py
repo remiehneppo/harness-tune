@@ -500,13 +500,36 @@ class DailyPiAgent(PiCodingAgent):
         return report
 
     def validate_patches(self, candidate):
+        self.validate_patch_surfaces(candidate, self._skill_entries)
+
+    @staticmethod
+    def validate_patch_surfaces(candidate, skill_entries):
         for patch in candidate.patches:
             if patch.surface not in EDITABLE:
                 raise ValueError(f"Daily Pi candidate targeted frozen surface {patch.surface}.")
             if patch.surface == "system_prompt" and patch.operation != "append_content":
                 raise ValueError("Daily Pi system prompt patches require append_content.")
-            if patch.surface == "skills" and patch.target_file not in self._skill_entries:
+            if patch.surface == "skills" and (
+                patch.target_file not in skill_entries or Path(patch.target_file).name != "SKILL.md"
+            ):
                 raise ValueError("Daily Pi skill patches must target a declared SKILL.md exactly.")
+
+    @staticmethod
+    def selected_tools(policy, baseline):
+        selection_keys = {"core_tools", "use_default_tools"}
+        if ({key: value for key, value in policy.items() if key not in selection_keys}
+                != {key: value for key, value in baseline.items() if key not in selection_keys}):
+            raise ValueError("Daily Pi tool patches may only select tools.")
+        tools = None
+        if "use_default_tools" in policy and type(policy["use_default_tools"]) is not bool:
+            raise ValueError("Daily Pi use_default_tools must be boolean.")
+        if policy != baseline and not policy.get("use_default_tools"):
+            tools = policy.get("core_tools")
+            if (not isinstance(tools, list) or len({str(tool) for tool in tools}) != len(tools) or
+                    any(not isinstance(tool, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", tool)
+                        or tool.startswith("mcp__") or tool == "codemode" for tool in tools)):
+                raise ValueError("Daily Pi tool selection requires exact non-MCP tool names.")
+        return tools
 
     def validate_candidate(self, manifest: HarnessManifest):
         identity = manifest.evaluation_identity()
@@ -524,18 +547,8 @@ class DailyPiAgent(PiCodingAgent):
         if not prompt.startswith(self._prompt):
             raise ValueError("Daily Pi system prompt patches must append to the manifest prompt.")
         policy = self._read_tools(manifest)
-        if any(policy.get(key) != self._tools.get(key) for key in policy.keys() | self._tools.keys()
-               if key not in {"core_tools", "use_default_tools"}):
-            raise ValueError("Daily Pi tool patches may only select tools.")
-        tools = None
-        if "use_default_tools" in policy and type(policy["use_default_tools"]) is not bool:
-            raise ValueError("Daily Pi use_default_tools must be boolean.")
-        if policy != self._tools and not policy.get("use_default_tools"):
-            tools = policy.get("core_tools")
-            if (not isinstance(tools, list) or len({str(tool) for tool in tools}) != len(tools) or
-                    any(not isinstance(tool, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", tool)
-                        or tool.startswith("mcp__") or tool == "codemode" for tool in tools)):
-                raise ValueError("Daily Pi tool selection requires exact non-MCP tool names.")
+        tools = self.selected_tools(policy, self._tools)
+        if tools is not None:
             inventories = [
                 set(state["available_tools"]) for state in self.identity.get("runtime", {}).values()
             ]

@@ -200,6 +200,8 @@ def trace_from_dict(data: Dict[str, Any]) -> ExecutionTrace:
         total_latency_ms=float(data.get("total_latency_ms", 0.0)),
         error_summary=data.get("error_summary"),
         verifier_output=data.get("verifier_output"),
+        verifier_status=data.get("verifier_status"),
+        measurement_id=data.get("measurement_id"),
     )
 
 
@@ -345,6 +347,8 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
     @staticmethod
     def _append_checkpoint(checkpoint_file: Path, trace: ExecutionTrace, identity: Optional[str] = None) -> None:
         checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+        if trace.measurement_id is None:
+            trace.measurement_id = uuid.uuid4().hex
         with open(checkpoint_file, "a", encoding="utf-8") as f:
             payload = asdict(trace)
             payload["evaluation_identity"] = identity
@@ -641,6 +645,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                     verifier_timeout_sec=ver_timeout,
                 )
                 trace.passed = ver_passed
+                trace.verifier_status = "passed" if ver_passed else "failed"
                 if ver_out:
                     trace.verifier_output = ver_out
                 if not ver_passed and not trace.error_summary:

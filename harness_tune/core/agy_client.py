@@ -44,11 +44,11 @@ class AgyCliClient:
     def __init__(
         self,
         agy_executable: str = "agy",
-        default_model: str = DEFAULT_AGY_MODEL,
+        default_model: Optional[str] = DEFAULT_AGY_MODEL,
         timeout_sec: int = 120,
     ):
         self.agy_executable = agy_executable
-        self.default_model = normalize_agy_model(default_model)
+        self.default_model = normalize_agy_model(default_model) if default_model else None
         self.timeout_sec = timeout_sec
 
     @staticmethod
@@ -115,13 +115,12 @@ class AgyCliClient:
                 f"agy CLI executable '{self.agy_executable}' not found in PATH."
             )
 
-        resolved_model = normalize_agy_model(model or self.default_model)
+        resolved_model = normalize_agy_model(model) if model else self.default_model
         t = timeout_sec if timeout_sec is not None else self.timeout_sec
 
         cmd = [
             agy_bin,
-            "--model",
-            resolved_model,
+            *(["--model", resolved_model] if resolved_model else []),
             "--output-format",
             "json",
             "--disable-slash-commands",
@@ -157,7 +156,7 @@ class AgyCliClient:
 
         return AgyResponse(
             text=response_text,
-            model=resolved_model,
+            model=resolved_model or str(envelope.get("model") or ""),
             status=status,
             conversation_id=envelope.get("conversation_id"),
             duration_seconds=float(envelope.get("duration_seconds", 0.0) or 0.0),

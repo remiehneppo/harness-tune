@@ -9,8 +9,15 @@ import sys
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
+from uuid import uuid4
+
+import yaml
 
 from harness_tune.core.agy_client import AgyCliClient, DEFAULT_AGY_MODEL
+from harness_tune.core.benchmark_review import (
+    DEFAULT_SKILL, atomic_write, digest, review_output, target_metadata, write_output_guide,
+)
+from harness_tune.core.review_proposals import load_bundle, synthesize
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.proposer import DedicatedProposer
 from harness_tune.core.regression_gate import EvaluationMetrics
@@ -146,6 +153,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Screen candidates on failed held-in tasks first before full held-in/held-out verification",
     )
 
+    opt_parser.add_argument("--proposals", type=Path, help="Score an approved proposals.json in one round.")
+
     # Subcommand: benchmark
     bench_parser = subparsers.add_parser("benchmark", help="Evaluate harness against benchmark dataset.")
     bench_parser.add_argument("--manifest", type=str, required=True, help="Path to harness.manifest.json")
@@ -168,6 +177,21 @@ def build_parser() -> argparse.ArgumentParser:
         default="./benchmark_eval_tmp",
         help="Directory to store workspace logs, checkpoint.jsonl, and baseline_traces.json",
     )
+
+    bench_parser.add_argument("--review", action="store_true", help="Review held-in results with agy.")
+    bench_parser.add_argument("--review-skill", type=Path, default=DEFAULT_SKILL)
+
+    review_parser = subparsers.add_parser("review", help="Review existing benchmark output with agy.")
+    review_parser.add_argument("--output-dir", type=Path, required=True)
+    review_parser.add_argument("--review-skill", type=Path, default=DEFAULT_SKILL)
+
+    proposal_parser = subparsers.add_parser("propose-from-reviews", help="Synthesize a patch bundle with agy.")
+    proposal_parser.add_argument("--manifest", type=Path, required=True)
+    proposal_parser.add_argument("--review", type=Path, action="append", required=True)
+    proposal_parser.add_argument("--output-dir", type=Path, required=True)
+
+    for review_command in (bench_parser, review_parser, proposal_parser):
+        review_command.add_argument("--review-model", help="Override the configured agy model.")
 
     return parser
 
@@ -199,6 +223,19 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.command in {"review", "propose-from-reviews"}:
+        try:
+            if args.command == "review":
+                review_output(args.output_dir, args.review_skill, AgyCliClient(default_model=args.review_model))
+            else:
+                synthesize(HarnessManifest.load(args.manifest), args.review, args.output_dir, AgyCliClient(default_model=args.review_model))
+            return 0
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+            print(f"{args.command} failed: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "benchmark" and args.audit and args.review:
+        parser.error("--review cannot be used with --audit")
+
     manifest_path = Path(args.manifest).resolve()
     if not manifest_path.exists():
         print(f"Error: Manifest file not found: {manifest_path}", file=sys.stderr)
@@ -212,10 +249,10 @@ def main() -> int:
             parser.error("--pi-profile daily requires terminal_bench and --agent-mode real")
         if any((args.target_model, args.provider, args.thinking, args.user_profile, args.skills_dir)):
             parser.error("--pi-profile daily uses the active Pi settings and discovery paths")
+        report_dir = Path(args.output_dir).resolve()
         try:
             with tempfile.TemporaryDirectory(prefix="harness-pi-daily-") as temp:
                 root = Path(temp)
-                report_dir = Path(args.output_dir).resolve()
                 try:
                     agent = DailyPiAgent(manifest, root, args.pi_mcp_config)
                 except DailyProfileParityError as exc:
@@ -230,11 +267,14 @@ def main() -> int:
                     report_dir=report_dir,
                     task_ids=[item.strip() for item in args.task_ids.split(",")] if args.task_ids else None, limit=args.limit,
                 )
+                _load_approved_candidates(args, manifest)
                 split = benchmark.get_split()
                 tasks = split.untouched_audit if getattr(args, "audit", False) else split.held_in + split.held_out
                 benchmark.prepare(agent, tasks)
                 return _execute(args, manifest, agent, benchmark)
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+            if args.command == "benchmark" and (report_dir / "pi_profile_parity.json").is_file():
+                write_output_guide(report_dir, audit=args.audit, checkpoint=False)
             print(f"Daily Pi evaluation failed: {exc}", file=sys.stderr)
             return 1
     if getattr(args, "target_model", None):
@@ -251,13 +291,24 @@ def main() -> int:
         use_user_profile=args.user_profile,
         user_skills_dir=args.skills_dir,
     )
-    return _execute(args, manifest, agent, _build_benchmark(args))
+    try:
+        _load_approved_candidates(args, manifest)
+        return _execute(args, manifest, agent, _build_benchmark(args))
+    except (ValueError, OSError, TypeError, KeyError, yaml.YAMLError) as exc:
+        print(f"{args.command} failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _load_approved_candidates(args, manifest) -> None:
+    if getattr(args, "proposals", None) is not None:
+        args.approved_candidates = load_bundle(args.proposals, manifest, args.pi_profile)
 
 
 def _execute(args, manifest, agent, benchmark) -> int:
     if args.command == "optimize":
         llm_caller = None
-        if args.orchestrator == "agy":
+        approved = getattr(args, "approved_candidates", None)
+        if args.orchestrator == "agy" and approved is None:
             agy_client = AgyCliClient(
                 default_model=args.proposer_model,
                 timeout_sec=max(120, args.timeout),
@@ -289,6 +340,7 @@ def _execute(args, manifest, agent, benchmark) -> int:
             precomputed_baseline=precomputed,
             precomputed_identity=identity,
             fast_screen_failed_only=args.fast_screen,
+            approved_candidates=approved,
         )
         return 0 if result["status"] in ("promoted", "perfect_baseline") else 2
 
@@ -305,6 +357,7 @@ def _execute(args, manifest, agent, benchmark) -> int:
         )
 
         sig = inspect.signature(benchmark.run_evaluation)
+        write_output_guide(out_dir, audit=args.audit, checkpoint="checkpoint_file" in sig.parameters)
         def _eval(tasks, subdir):
             if not tasks:
                 return []
@@ -327,31 +380,41 @@ def _execute(args, manifest, agent, benchmark) -> int:
             if not split.untouched_audit:
                 raise ValueError("This benchmark selection has no reserved audit tasks.")
             audit_traces = _eval(split.untouched_audit, "untouched_audit")
-            (out_dir / "audit_traces.json").write_text(
+            atomic_write(
+                out_dir / "audit_traces.json",
                 json.dumps({
                     "evaluation_identity": benchmark.evaluation_identity(agent, manifest, split.untouched_audit),
                     "traces": [asdict(trace) for trace in audit_traces],
                     "metrics": asdict(EvaluationMetrics.from_traces(audit_traces)),
                 }, indent=2),
-                encoding="utf-8",
             )
             return 0
 
+        review_target = target_metadata(manifest, args.pi_profile)
         traces_in = _eval(split.held_in, "held_in")
         traces_ho = _eval(split.held_out, "held_out")
         all_traces = traces_in + traces_ho
+        held_in_records = [asdict(trace) for trace in traces_in]
+        # A checkpoint replay returns the original measurement records.
+        if "checkpoint_file" in sig.parameters:
+            measurements = sorted(held_in_records, key=lambda record: record["task_id"])
+            run_id = digest({"target": review_target, "held_in": measurements})
+        else:
+            run_id = digest(uuid4().hex)
 
         metrics_in = EvaluationMetrics.from_traces(traces_in)
         metrics_ho = EvaluationMetrics.from_traces(traces_ho)
         metrics_all = EvaluationMetrics.from_traces(all_traces)
 
-        (out_dir / "baseline_traces.json").write_text(
+        atomic_write(
+            out_dir / "baseline_traces.json",
             json.dumps(
                 {
+                    "run_id": run_id,
                     "evaluation_identity": benchmark.evaluation_identity(
                         agent, manifest, split.held_in + split.held_out
                     ),
-                    "held_in": [asdict(t) for t in traces_in],
+                    "held_in": held_in_records,
                     "held_out": [asdict(t) for t in traces_ho],
                     "metrics_in": asdict(metrics_in),
                     "metrics_ho": asdict(metrics_ho),
@@ -359,12 +422,15 @@ def _execute(args, manifest, agent, benchmark) -> int:
                 },
                 indent=2,
             ),
-            encoding="utf-8",
         )
-        (out_dir / "summary.json").write_text(
+        atomic_write(
+            out_dir / "summary.json",
             json.dumps(
                 {
                     "harness_id": manifest.harness_id,
+                    "review_target": review_target,
+                    "run_id": run_id,
+                    "expected_held_in": len(split.held_in),
                     "benchmark": args.benchmark,
                     "overall_pass_rate": metrics_all.pass_rate,
                     "passed_runs": metrics_all.passed_runs,
@@ -374,7 +440,6 @@ def _execute(args, manifest, agent, benchmark) -> int:
                 },
                 indent=2,
             ),
-            encoding="utf-8",
         )
 
         print(
@@ -383,7 +448,14 @@ def _execute(args, manifest, agent, benchmark) -> int:
             f"Held-in: {metrics_in.passed_runs}/{metrics_in.total_runs} ({metrics_in.pass_rate:.1%}) | "
             f"Held-out: {metrics_ho.passed_runs}/{metrics_ho.total_runs} ({metrics_ho.pass_rate:.1%})"
         )
-        print(f"Saved traces & checkpoint to: {out_dir}")
+        print(f"Saved benchmark reports to: {out_dir}")
+        if args.review:
+            try:
+                review_output(out_dir, args.review_skill, AgyCliClient(default_model=args.review_model, timeout_sec=max(120, args.timeout)))
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+                print(f"Benchmark saved, but review failed: {exc}. "
+                      "Retry with review --output-dir DIR.", file=sys.stderr)
+                return 1
         return 0
 
     return 0

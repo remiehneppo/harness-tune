@@ -11,6 +11,12 @@ from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.proposer import HarnessCandidate, DeclarativePatch
 
 
+def patch_format(path: Path) -> str:
+    if path.suffix in {".yaml", ".yml"}:
+        return "yaml"
+    return "markdown" if path.suffix == ".md" else "text"
+
+
 class IsolatedPatcher:
     """Clones baseline harness into a dedicated isolated directory and applies bounded patches."""
 
@@ -38,6 +44,9 @@ class IsolatedPatcher:
         source_dir = source_dir.resolve()
         if source_dir.is_relative_to(output_base):
             raise ValueError("Candidate output must not contain the baseline harness.")
+
+        for patch in candidate.patches:
+            self._validated_target(source_dir, baseline_manifest, patch)
 
         def ignore_output(directory: str, names: list[str]) -> set[str]:
             return {
@@ -123,12 +132,12 @@ class IsolatedPatcher:
                     return True
         return False
 
-    def _apply_patch(
+    def _validated_target(
         self,
         root_dir: Path,
         manifest: HarnessManifest,
         patch: DeclarativePatch,
-    ) -> None:
+    ) -> Path:
         rel_str = str(patch.target_file).replace("\\", "/")
 
         # Security check: Never edit immutable boundaries or path traversal
@@ -151,6 +160,12 @@ class IsolatedPatcher:
                 f"Patch target '{rel_str}' escapes harness directory '{root_resolved}'! Denied."
             ) from exc
 
+        prompt = manifest.surfaces.get("system_prompt")
+        if isinstance(prompt, dict) and prompt.get("immutable_sections"):
+            declared_prompt = root_resolved / self._normalize_rel(prompt["path"])
+            if declared_prompt != declared_prompt.resolve():
+                raise ValueError("An immutable prompt must use its canonical path.")
+
         verification = manifest.surfaces.get("verification_policy")
         if isinstance(verification, dict):
             verification = verification.get("path")
@@ -164,20 +179,68 @@ class IsolatedPatcher:
                 f"Patch target '{rel_str}' is not declared under surface '{patch.surface}'! Denied."
             )
 
+        resolved_rel = target_path.relative_to(root_resolved).as_posix()
+        if manifest.is_protected(resolved_rel) or resolved_rel == manifest.manifest_rel_path:
+            raise PermissionError("Patch target resolves to a protected path.")
+        if not self._is_declared_surface_target(manifest, patch.surface, resolved_rel):
+            raise PermissionError("Patch target resolves outside its declared surface.")
+        if resolved_rel != self._normalize_rel(rel_str):
+            raise ValueError("Patch targets must use their declared canonical path.")
+        return target_path
+
+    def _apply_patch(self, root_dir: Path, manifest: HarnessManifest, patch: DeclarativePatch) -> None:
+        target_path = self._validated_target(root_dir, manifest, patch)
+        file_format = patch_format(target_path)
+        prompt = manifest.surfaces.get("system_prompt")
+        immutable_sections = prompt.get("immutable_sections") if isinstance(prompt, dict) else None
+        if immutable_sections and target_path == (root_dir / prompt["path"]).resolve():
+            if not isinstance(immutable_sections, list) or not all(
+                isinstance(section, str) and section.strip() for section in immutable_sections
+            ):
+                raise ValueError("Immutable prompt sections must be a list of headings.")
+            if file_format != "markdown" or not target_path.is_file():
+                raise ValueError("Immutable prompt sections require an existing Markdown prompt.")
+            original = target_path.read_text(encoding="utf-8")
+            updated = self._render_markdown(original, patch)
+            for section in immutable_sections:
+                before = self._immutable_section(original, section)
+                if not before or self._immutable_section(updated, section) != before:
+                    raise PermissionError(f"Patch changes or obscures immutable prompt section {section!r}.")
+            target_path.write_text(updated, encoding="utf-8")
+            return
+
         if not target_path.exists():
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            if target_path.suffix in [".yaml", ".yml"]:
-                target_path.write_text("{}\n", encoding="utf-8")
-            else:
-                target_path.write_text("", encoding="utf-8")
+            target_path.write_text("{}\n" if file_format == "yaml" else "", encoding="utf-8")
 
-        # Apply based on file extension
-        if target_path.suffix in [".yaml", ".yml"]:
+        if file_format == "yaml":
             self._patch_yaml(target_path, patch)
-        elif target_path.suffix == ".md":
-            self._patch_markdown(target_path, patch)
+        elif file_format == "markdown":
+            original = target_path.read_text(encoding="utf-8")
+            target_path.write_text(self._render_markdown(original, patch), encoding="utf-8")
         else:
             self._patch_text(target_path, patch)
+
+    @staticmethod
+    def _immutable_section(content: str, name: str) -> str | None:
+        def normalize(title):
+            return re.sub(r"[_\s-]+", " ", title.strip().strip("#").strip()).casefold()
+
+        # A heading hidden inside an HTML comment or a fenced block is absent.
+        hidden = r"<!--.*?(?:-->|\Z)|^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[ \t]*$|\Z)"
+        visible = re.sub(hidden, lambda match: re.sub(r"[^\r\n]", " ", match[0]),
+                         content, flags=re.MULTILINE | re.DOTALL)
+        headings = [
+            (match.start(), len(match[1]), normalize(match[2]))
+            for match in re.finditer(r"^[ \t]{0,3}(#{1,6})[ \t]+([^\r\n]+)", visible, re.MULTILINE)
+        ]
+        matches = [index for index, (_, _, title) in enumerate(headings) if title == normalize(name)]
+        if len(matches) != 1:
+            return None
+        index = matches[0]
+        start, level, _ = headings[index]
+        end = next((offset for offset, depth, _ in headings[index + 1:] if depth <= level), len(content))
+        return content[start:end].rstrip("\r\n")
 
     def _patch_yaml(self, path: Path, patch: DeclarativePatch) -> None:
         if patch.operation == "replace_content":
@@ -241,8 +304,7 @@ class IsolatedPatcher:
                 break
         return start_idx, end_idx, level
 
-    def _patch_markdown(self, path: Path, patch: DeclarativePatch) -> None:
-        content = path.read_text(encoding="utf-8")
+    def _render_markdown(self, content: str, patch: DeclarativePatch) -> str:
         if patch.operation == "append_rule":
             header = patch.path.strip() or "Rule"
             addition = f"\n\n### {header}\n- {patch.value}\n"
@@ -278,7 +340,7 @@ class IsolatedPatcher:
                 content = "\n".join(updated).strip() + ("\n" if updated else "")
         else:
             raise ValueError(f"Unsupported markdown operation: {patch.operation}")
-        path.write_text(content, encoding="utf-8")
+        return content
 
     def _patch_text(self, path: Path, patch: DeclarativePatch) -> None:
         if patch.operation == "replace_content":

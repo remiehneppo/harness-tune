@@ -344,6 +344,7 @@ class TerminalBenchAdapter(AbstractBenchmark):
                 timeout_sec=task.timeout_sec or self.timeout_sec,
             )
 
+            trace.verifier_status = "not_run"
             # 2. Run deterministic verification script if present
             if task.verification_script and trace.passed:
                 try:
@@ -356,6 +357,7 @@ class TerminalBenchAdapter(AbstractBenchmark):
                         text=True,
                         timeout=30,
                     )
+                    trace.verifier_status = "passed" if res.returncode == 0 else "failed"
                     if res.returncode != 0:
                         detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
                         trace.passed = False
@@ -364,6 +366,7 @@ class TerminalBenchAdapter(AbstractBenchmark):
                             trace.error_summary = f"Verifier failed: {detail[:200]}"
                 except Exception as ex:
                     trace.passed = False
+                    trace.verifier_status = "error"
                     trace.verifier_output = f"Verifier error: {str(ex)}"
                     if not trace.error_summary:
                         trace.error_summary = f"Verifier error: {str(ex)[:200]}"

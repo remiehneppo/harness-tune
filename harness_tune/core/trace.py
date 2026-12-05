@@ -34,6 +34,8 @@ class ExecutionTrace:
     total_latency_ms: float = 0.0
     error_summary: Optional[str] = None
     verifier_output: Optional[str] = None
+    verifier_status: Optional[str] = None  # passed, failed, error, or not_run
+    measurement_id: Optional[str] = None  # Persisted for checkpointed measurements.
 
     @property
     def total_tool_calls(self) -> int:

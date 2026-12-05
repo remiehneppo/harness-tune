@@ -116,8 +116,13 @@ class HarnessEvolutionEngine:
         precomputed_baseline: Optional[Dict[str, List[ExecutionTrace]]] = None,
         fast_screen_failed_only: bool = False,
         precomputed_identity: Optional[str] = None,
+        approved_candidates: Optional[List[HarnessCandidate]] = None,
     ) -> Dict[str, Any]:
         cycle_start = time.time()
+        if approved_candidates is not None:
+            max_rounds = 1
+            max_proposals = len(approved_candidates)
+            fast_screen_failed_only = False
         if self._explicit_gate is None:
             manifest_gate = self._load_gate_from_manifest(baseline_manifest)
             self.gate = manifest_gate or RegressionGate()
@@ -214,7 +219,7 @@ class HarnessEvolutionEngine:
             evidence: EvidenceBundle = self.miner.analyze(current_traces_in)
             print(evidence.summary())
 
-            if not evidence.clusters:
+            if not evidence.clusters and approved_candidates is None:
                 if round_idx == 1:
                     print("✨ Baseline already achieved 100% on held-in split! No failures to optimize.")
                     summary_payload = {
@@ -236,8 +241,9 @@ class HarnessEvolutionEngine:
                 print("✨ Current promoted harness achieved 100% on held-in split! Stopping early.")
                 break
 
-            print(f"\n💡 [Phase 3/5] {round_label}Dedicated Proposer Generating Candidates...")
-            candidates: List[HarnessCandidate] = self.proposer.propose(
+            source = "Loading approved candidates" if approved_candidates is not None else "Generating candidates"
+            print(f"\n💡 [Phase 3/5] {round_label}{source}...")
+            candidates = approved_candidates if approved_candidates is not None else self.proposer.propose(
                 manifest=current_manifest,
                 evidence=evidence,
                 max_proposals=max_proposals,
@@ -417,8 +423,14 @@ class HarnessEvolutionEngine:
                     reject_candidate(cand, str(exc))
                     continue
 
-                self._validate_traces(cand_manifest, split.held_in, cand_traces_in)
-                self._validate_traces(cand_manifest, split.held_out, cand_traces_ho)
+                try:
+                    self._validate_traces(cand_manifest, split.held_in, cand_traces_in)
+                    self._validate_traces(cand_manifest, split.held_out, cand_traces_ho)
+                except ValueError as exc:
+                    if approved_candidates is None:
+                        raise
+                    reject_candidate(cand, str(exc))
+                    continue
                 metrics_cand_in = EvaluationMetrics.from_traces(cand_traces_in)
                 metrics_cand_ho = EvaluationMetrics.from_traces(cand_traces_ho)
 
