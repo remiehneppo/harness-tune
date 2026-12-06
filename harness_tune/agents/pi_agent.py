@@ -363,13 +363,16 @@ class PiCodingAgent(AbstractCodingAgent):
         model_profile: ModelProfile,
         packages: Optional[List[str]] = None,
         compat: Optional[Dict[str, Any]] = None,
+        *,
+        api: str = "openai-completions",
+        modalities: tuple[str, ...] = ("text",),
     ) -> None:
         """Write a secret-free models.json and settings.json into target_dir for isolated container runs."""
         target_dir.mkdir(parents=True, exist_ok=True)
         provider_name = model_profile.provider if model_profile.provider not in ("", "unknown") else "local"
         provider_entry: Dict[str, Any] = {
             "baseUrl": base_url,
-            "api": "openai-completions",
+            "api": api,
             "apiKey": "local-unused",
             "models": [
                 {
@@ -378,11 +381,11 @@ class PiCodingAgent(AbstractCodingAgent):
                     "contextWindow": model_profile.context_window,
                     "maxTokens": 16384,
                     "reasoning": True,
-                    "input": ["text"],
+                    "input": list(modalities),
                 }
             ],
         }
-        if compat:
+        if compat and api == "openai-completions":
             provider_entry["compat"] = dict(compat)
 
         models_payload = {"providers": {provider_name: provider_entry}}
@@ -657,6 +660,22 @@ class PiCodingAgent(AbstractCodingAgent):
         )
         verifier_output = parser.final_assistant_text or stderr_text or None
         return steps, passed, parser.total_tokens, verifier_output, error_summary
+
+    def run_isolated_trial(self, command_prefix, instruction, harness, timeout_sec):
+        """Run Pi via a caller-provided sandbox command and apply manifest policies."""
+        runtime = self._load_yaml_surface(harness, "runtime_policy")
+        tools = self._load_yaml_surface(harness, "tool_policy")
+        skills = [path.read_text(encoding="utf-8") for path in self._resolve_skill_paths(harness)]
+        flags = self._build_pi_flags(instruction, harness, self._load_system_prompt(harness),
+                                     runtime, tools, skills)
+        steps, _, tokens, _, error = self._run_real_pi_json(
+            cmd=[*command_prefix, *flags], workspace=None, env=None, timeout_sec=timeout_sec,
+            max_steps=int(runtime.get("max_steps", 25)),
+            max_tool_errors=int(runtime.get("max_consecutive_same_tool_errors", 2)),
+            early_stop_on_repeated_failure=bool(runtime.get("early_stop_on_repeated_failure", True)),
+            fail_on_infrastructure_error=True, required_event="agent_start",
+        )
+        return {"tokens": tokens, "steps": len(steps), "agent_stop": error}
 
     def run_task_in_container(
         self,

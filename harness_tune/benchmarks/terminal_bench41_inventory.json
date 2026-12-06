@@ -1,0 +1,200 @@
+{
+  "atrx-vep-crispr": {
+    "digest": "35f775f4551c05aecc22010e38bbc49e422760216f8a7312cfc4d371b09c40e8"
+  },
+  "batched-eval-parity": {
+    "digest": "8e6fcd2a59437bc312395d52945db3e860781a3b4d1ecc1023874e7b2664b121"
+  },
+  "biped-contact-dynamics": {
+    "digest": "e93680c68b7f6de8bb94f78f26d47d2706740f1285db248a4ae5b723ea2d2315"
+  },
+  "bun-sourcemap-leak": {
+    "digest": "d184400ecbb5f2fd62aeb7c2ba71a0794c5526a0af9e74d8d2af5a0431f9709a"
+  },
+  "cad-model": {
+    "digest": "9855254c63a2c6e40cc8cb0df3c8ed8d221756128f25bfd3b86f6f874f570d2b"
+  },
+  "cargo-flight-dispatch": {
+    "digest": "8a28959dc15233396fc9918cbb836db3e6aca371fe6b635e3948567a8f580dc5"
+  },
+  "coq-block-bound": {
+    "digest": "7b1a92c91609b2d4e959c8ac4d33d303bbff4301825161ba23712fd0821f2d50"
+  },
+  "ctr-optimization": {
+    "digest": "d98e183596f8e32cf16b97c17671425900b333d649fc12a2c926313ec911a102"
+  },
+  "cumulative-layout-shift": {
+    "digest": "b7841506f5bf073640bea90e39c36c11fbdfde2fbc383d30c7efed990c4f3ebc"
+  },
+  "data-anonymization": {
+    "digest": "3c4350e940ed14a234784855a45cf4e64e7a0053392995c18883a23dca58cfd6"
+  },
+  "distributed-dedup": {
+    "digest": "45beb9c43be36377aff5fb6d551c3f9695cefdf028fc5f21e065f842688ef575"
+  },
+  "embedding-drift-monitor": {
+    "digest": "24c0a9749315c29a2f54dc80861ad6c2cec3fc69c28345dbb5498fa953df3744"
+  },
+  "fin-saccr-rwa": {
+    "digest": "2977aefde8214787ff388eb818f867570030b4b870b5c016bdd6b7c1216a1a9b"
+  },
+  "foodstuff-beta-activity": {
+    "digest": "15eff1cf5b942b1969041f2fafe43f10d8c67e93269ed6d0a612e1ea9b6c0b9c"
+  },
+  "formal-crypto": {
+    "digest": "78f5ef4c4255775a565ebff1e09e27725788c8d860c8213e8be7ae7ee555ef19"
+  },
+  "fp8-rmsnorm-gemm": {
+    "digest": "4b5d91e09db9699c0907ca207c246627ec43a5e4fb56bcfaec718ff4df4e6351"
+  },
+  "freecad-impeller": {
+    "digest": "5f484e52c57133c6adbceae5a0abdcdfe9b454a3377d152d35429d38033e52b0"
+  },
+  "freecad-platform-drawing": {
+    "digest": "51bdda3acdf7065525efe1ba09c91a4d0c1626a1ff5d628d2627ad810e009005"
+  },
+  "freecad-spring-clip": {
+    "digest": "e159f6454b2b362e209f3be97fd12395e416a6615f4c694f38925ed985a2c54e"
+  },
+  "freight-dispatch-shift": {
+    "digest": "d3e39f155d154b00e35bc8d3254cb60b9db55543c8c65baeb186c5e44c0b03f6"
+  },
+  "glycan-ms2-elucidation": {
+    "digest": "f147a8cc36be590cc656a03789c12e031ef402743b36718029e1e53e6b79094c"
+  },
+  "gsea-proteomics": {
+    "digest": "53198b3f2d34727e71dfbed3ea7790d7cca22a2dec689ed4cefff6a8352be8ff"
+  },
+  "heat-pump-warranty": {
+    "digest": "b8dec4704a72d0ab194cd7a06760a62a5182b022a0c705c46e82858cae81d79d"
+  },
+  "hof-topology-interpenetration": {
+    "digest": "b753f6a43f8b3889fd282b288d4d1506c96894f9df43e71216140cc2cf0bea49"
+  },
+  "html-js-filter": {
+    "digest": "556e71cae485f5cc03544895beeaf25d1a8ea368a779e459e4dd02d0993c7076"
+  },
+  "interleaved-vigenere": {
+    "digest": "31e1a82c772faa0e9476cce573f6b5705d4583dbb642e77a920e530e7f5327fc"
+  },
+  "intrastat-meldung": {
+    "digest": "49a371bb44952f2424104fb24618c1d7cb033b6e78b067104ed213649def6860"
+  },
+  "jax-speedrun-gpu": {
+    "digest": "50365103bd41c03bd456c2f4af98c94b8783e3ceff460dd802d76bcf86b93a98"
+  },
+  "ks-solver-cpp": {
+    "digest": "32452dd2a84fea2d6fa96738736bf578bec706e0564a9f2d028525f532e03e1c"
+  },
+  "kv-live-surgery": {
+    "digest": "346e02f4a435c425b3501a26d66c8656387d858d1fa86a9dc30d60b9f6bf3524"
+  },
+  "lake-temp-glm": {
+    "digest": "bbde325d95b65e7bedf341e9f12fcfa89e70b6a71e4149cdd758ccf87a4b64f5"
+  },
+  "layout-config-recreation": {
+    "digest": "7c7abb70be5745330c708d5c95523a780c5955c156d974de3907490a47c4a7d2"
+  },
+  "layout-config-recreation2": {
+    "digest": "4058083d208a002572011ec5be207f9314b7c1427adeeaf941bcb7de2d4ae2a5"
+  },
+  "legacy-utility-triage": {
+    "digest": "12345fd734b22075f861ee3f4f1a68a8c5a0c0a753968812e02ca5c5b0f686bb"
+  },
+  "live-database-cutover": {
+    "digest": "bd99ae7967edf82fd0d24f84339d844eace0958dd19719af95006a7c22b3e848"
+  },
+  "math-eval-grader": {
+    "digest": "5ec2b079c010aca5e6bd7d8673b0585f7966dc3c4aeb578b5b3eb0225942828c"
+  },
+  "medical-claims-processing": {
+    "digest": "20c9a7f0af7777c0b6865570739881c375d730a54087095087357ab88978b0e3"
+  },
+  "mp-checkpoint-consolidation": {
+    "digest": "5bd68aac5a716a58b1ec626e031b2f9d463f6b7b2bf7d350335a929b6c1c80d0"
+  },
+  "music-harmony": {
+    "digest": "d7503129fd0b669edab11df0b7ba2f09a321d692a5fb6a223014d3466f4bd1d7"
+  },
+  "mvcc-lsm-compaction": {
+    "digest": "9a9c4e21b07b19a944d47f772ca311b56d228f0d74bbfec4b134988c4a7e3025"
+  },
+  "nextjs-performance": {
+    "digest": "23432517b0daa823f47d85557d5b35c44a45437234886e1d8398c7ecb976e52c"
+  },
+  "ontology-kg-querying": {
+    "digest": "56eda60e83d71d6ef625953c579f173cfdb2847f2a84c871dce6f83eecbf213c"
+  },
+  "payments-pipeline-fix": {
+    "digest": "da621cabdcec8b1f7ea5ffc25fa13ca43c8b50c422619d6fd35a3e9bc0532b8a"
+  },
+  "photonic-waveguide-routing": {
+    "digest": "fd3dc3f41d31bd658c870e10eb6e1d1e602eb1d3dac32dd0d8e91f852a560939"
+  },
+  "pretrain-shard-corruption": {
+    "digest": "0502a1a8591428a742cd548545119c0236d7ca44e0ee32594435b39ebae252e2"
+  },
+  "production-planning": {
+    "digest": "7d48e405de21835c0801cd9c7c4c15567b24828c4bd4ba1c9afde728510d5558"
+  },
+  "protein-autointerp-disulfide": {
+    "digest": "6b70e021517706840f3337efb8ba869694c51a137f675b3d335ba11b4f1bc933"
+  },
+  "react-lead-form": {
+    "digest": "48bbe8feecde1686d50fb604ff5bb0923cc678aa8b897469646cfcb6a5ac5779"
+  },
+  "retro-console-soc": {
+    "digest": "6d5048bfee4dc5fe116fa39846e271b2ab6faa2e4b43c4999c930b8277e828e1"
+  },
+  "risk-scorer-replay": {
+    "digest": "5b8a5a851bd80a27779e71f767db038d651db5704929508ed1b7a46eb1ac868d"
+  },
+  "roy-polymorph-cn": {
+    "digest": "65b167a3952b52d62ccf30bde12da8a4f91268b1dd522b1449dbc5b8855a4c66"
+  },
+  "rs-archive-clone": {
+    "digest": "0421aa5ef7ac7b59c71d5446a9faec49212a4d58968f8d22af730a2e6277a78c"
+  },
+  "satb-audio-transcription": {
+    "digest": "9148ab6614fc34dfe3e7713bfe0ff6aa7a3bd9c8299b993f7e553392ebeb9f7b"
+  },
+  "session-window-debug": {
+    "digest": "5c803b773e9fe84de6233fae482ab402dacbd49e9b047bd955bd26397ce31595"
+  },
+  "sglang-qwen-burst": {
+    "digest": "1291099b81f16689e8b88c9f040171ecede8ad17fb4abfd777653ef2e25b1695"
+  },
+  "shadow-relay": {
+    "digest": "132c0524d622083b76be54a1394b5742fa33a9d5593340f616f7a2a7ea0dc3da"
+  },
+  "sound-change-cascade": {
+    "digest": "e7741cd89c7f55cff3f7acd7c71ac0673ab50f65336e8b84e3bc79ddd26c24a6"
+  },
+  "takens-embedding-lean": {
+    "digest": "b7639580aaf98c2965ccb6269b929db31f0be505c5106c5f8064f751ebfcb0ac"
+  },
+  "telecom-entity-resolution": {
+    "digest": "8d39a20298beeb4d5f68c544df5f9528d9ecad459a8148a06d192e8e38fb4d2d"
+  },
+  "uefi-bootkit": {
+    "digest": "2e47975d07def1d829cbb1e7edec88f54a1b3ca04f3916c1d5b1f87d90080016"
+  },
+  "vba-userform-port": {
+    "digest": "02213cba369e5e282574c5ff2b68035695e1bd66853e34d43d0042b1f7b6662d"
+  },
+  "vf2-speedup-networkx": {
+    "digest": "cee61cda1d4ef6dd929f01dae7a7285f3ea5ba7b43cf5329c72daad6d15c5502"
+  },
+  "vllm-deepseek-streaming": {
+    "digest": "1453c766f051ceb61d8468769a61ac8af94d1fe18b23dcbbbc4362d95d33d62d"
+  },
+  "vpp-loss-divergence": {
+    "digest": "fd4a82bd601b630fa7737f67472e33edea728a9bb6c027111dd4cbbf07b358de"
+  },
+  "wal-recovery-ordering": {
+    "digest": "b9fc3645e9f6caa0c7b737e19ab83f7a1bb0aea35a401d7bb57c25beb080fdbd"
+  },
+  "wdm-design": {
+    "digest": "76ff9dfe7c9fb264ac0c9b56a17cee6edbde7ddf59f1194b982809a4499e1758"
+  }
+}

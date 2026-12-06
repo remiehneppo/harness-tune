@@ -24,6 +24,7 @@ from harness_tune.core.regression_gate import EvaluationMetrics
 from harness_tune.core.trace import ExecutionTrace
 from harness_tune.agents.pi_agent import PiCodingAgent
 from harness_tune.agents.pi_daily import DailyPiAgent, DailyProfileParityError
+from harness_tune.benchmarks import terminal_bench41_native
 from harness_tune.benchmarks.pi_daily import DailyPiBenchmark
 from harness_tune.benchmarks.terminal_bench import TerminalBenchAdapter
 from harness_tune.benchmarks.terminal_bench2_docker import (
@@ -33,7 +34,7 @@ from harness_tune.benchmarks.terminal_bench2_docker import (
 from harness_tune.benchmarks.swe_bench import SWEBenchAdapter
 from harness_tune.engine import HarnessEvolutionEngine
 
-BENCHMARK_CHOICES = ["terminal_bench", "terminal_bench_2_full", "swe_bench"]
+BENCHMARK_CHOICES = ["terminal_bench", "terminal_bench_2_full", terminal_bench41_native.NAME, "swe_bench"]
 
 
 def _add_shared_benchmark_args(p: argparse.ArgumentParser) -> None:
@@ -44,13 +45,13 @@ def _add_shared_benchmark_args(p: argparse.ArgumentParser) -> None:
         type=str,
         default="terminal_bench",
         choices=BENCHMARK_CHOICES,
-        help="Benchmark adapter: terminal_bench (6 light tasks), terminal_bench_2_full (89 Docker tasks), or swe_bench",
+        help="Benchmark adapter",
     )
     p.add_argument(
         "--dataset-path",
         type=str,
         default=None,
-        help="Custom JSON task file (terminal_bench) or local git repo path (terminal_bench_2_full)",
+        help="Custom JSON task file (terminal_bench) or local dataset directory (terminal_bench_2_full and terminal_bench_4_1_native)",
     )
     p.add_argument(
         "--docker-network",
@@ -63,7 +64,7 @@ def _add_shared_benchmark_args(p: argparse.ArgumentParser) -> None:
         "--limit",
         type=int,
         default=None,
-        help="Optional max number of tasks to evaluate (for smoke testing terminal_bench_2_full)",
+        help="Optional max number of tasks to evaluate (for smoke testing)",
     )
     p.add_argument(
         "--task-ids",
@@ -292,9 +293,17 @@ def main() -> int:
         user_skills_dir=args.skills_dir,
     )
     try:
+        if args.benchmark == terminal_bench41_native.NAME:
+            if args.command != "benchmark" or args.audit or args.review:
+                parser.error("terminal_bench_4_1_native supports benchmark without --audit or --review")
+            if args.agent_mode == "simulated" or args.user_profile or args.skills_dir:
+                parser.error("terminal_bench_4_1_native requires isolated real Pi")
+            if args.timeout <= 0:
+                parser.error("--timeout must be positive")
+            return terminal_bench41_native.evaluate(args, manifest, agent)
         _load_approved_candidates(args, manifest)
         return _execute(args, manifest, agent, _build_benchmark(args))
-    except (ValueError, OSError, TypeError, KeyError, yaml.YAMLError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"{args.command} failed: {exc}", file=sys.stderr)
         return 1
 

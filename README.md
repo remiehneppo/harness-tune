@@ -213,3 +213,36 @@ chỉ đọc ở phía server. Tool phải quảng bá `readOnlyHint: true`. Pi 
 ghi phiên bản, model, thinking level, tool, skill, extension, hash prompt
 thực tế và phần khác biệt do MCP đã chọn. Lượt đánh giá dừng trước khi gửi
 request tới model nếu đối chiếu profile hoặc kiểm tra MCP thất bại.
+
+### Terminal-Bench 4.1 on Linux
+
+```bash
+python3 -m harness_tune.cli benchmark \
+  --manifest configs/harness.manifest.json \
+  --benchmark terminal_bench_4_1_native \
+  --provider local --target-model arex-2 \
+  --output-dir ./benchmark_eval_tmp/tb41-native
+```
+
+The native runner inventories the 66 tasks from release 4.1.0. Pass a local
+checkout or its `tasks/` directory with `--dataset-path`, or let the runner
+cache the pinned Git release. Use `--task-ids` with comma-separated IDs or
+`--limit` for a smaller run. `--timeout` sets the Pi time budget in seconds.
+
+The runner needs x86_64 Linux, Bubblewrap with working user namespaces,
+`mmdebstrap`, `uv`, and a managed Pi installation. It builds a reusable Ubuntu
+24.04 root filesystem from OS packages and prepares locked Python dependencies
+outside the trial namespaces. Pi supports configured OpenAI-compatible providers
+and the built-in Google Gemini, OpenAI, and Anthropic API keys. For custom
+providers, declare image support in the selected model's `input` array when
+the model supports it. `HARNESS_NATIVE_MODEL_URL` and `HARNESS_NATIVE_MODEL_KEY`
+can supply the endpoint and credential. `HARNESS_NATIVE_MODEL_API` selects
+`openai-completions`, `openai-responses`, or `anthropic-messages` for an override. A local
+relay holds the credential on the host. Agent and verifier run in separate
+namespaces, and the verifier receives the declared artifacts.
+
+`native-report.json` records all selected IDs, per-task outcomes, the pass rate
+among graded tasks, and graded coverage out of 66. The report identifies this
+configuration as native for comparison with Harbor results. Only graded outcomes
+are reused from `native-checkpoints/`. Tasks without a reviewed native recipe
+or working runtime are marked blocked with a reason.
