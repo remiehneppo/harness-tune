@@ -36,9 +36,11 @@ class HarnessRegistry:
         try:
             with open(self.lineage_file, "r", encoding="utf-8") as f:
                 raw = json.load(f)
+            if not isinstance(raw, list):
+                raise TypeError("lineage root must be a JSON array")
             return [LineageNode(**item) for item in raw]
-        except Exception:
-            return []
+        except (OSError, json.JSONDecodeError, TypeError, KeyError) as exc:
+            raise ValueError(f"Corrupt lineage file {self.lineage_file}: {exc}") from exc
 
     def _save_lineage(self) -> None:
         with open(self.lineage_file, "w", encoding="utf-8") as f:

@@ -46,7 +46,7 @@ class IsolatedPatcher:
             raise ValueError("Candidate output must not contain the baseline harness.")
 
         for patch in candidate.patches:
-            self._validated_target(source_dir, baseline_manifest, patch)
+            self.validated_target(source_dir, baseline_manifest, patch)
 
         def ignore_output(directory: str, names: list[str]) -> set[str]:
             return {
@@ -65,7 +65,7 @@ class IsolatedPatcher:
 
         # 2. Verify and apply each patch
         for patch in candidate.patches:
-            self._apply_patch(candidate_dir, baseline_manifest, patch)
+            self.apply_patch(candidate_dir, baseline_manifest, patch)
 
         # 3. Save new candidate manifest in the isolated directory
         manifest_rel_path = baseline_manifest.manifest_rel_path
@@ -91,38 +91,33 @@ class IsolatedPatcher:
         return updated_manifest
 
     @staticmethod
-    def _normalize_rel(rel_path: str) -> str:
+    def normalize_rel(rel_path: str) -> str:
+        """Normalize a relative harness path using forward slashes."""
         parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p != "."]
         return "/".join(parts)
+
+    _normalize_rel = normalize_rel
 
     def _is_declared_surface_target(
         self, manifest: HarnessManifest, surface: str, rel_str: str
     ) -> bool:
-        norm_target = self._normalize_rel(rel_str)
+        norm_target = self.normalize_rel(rel_str)
         surface_val = manifest.surfaces.get(surface)
         if surface_val is None:
             return False
 
-        allowed_entries: List[str] = []
-        if surface == "skills":
-            entries = [str(entry) for entry in manifest.skill_entries()]
-            if isinstance(surface_val, dict):
-                if any(norm_target == self._normalize_rel(entry) for entry in entries):
-                    return True
-            else:
-                allowed_entries.extend(entries)
-        elif isinstance(surface_val, str):
-            allowed_entries.append(surface_val)
-        elif isinstance(surface_val, list):
-            allowed_entries.extend(str(item) for item in surface_val)
-
-        if isinstance(surface_val, dict):
-            for key in ("path", "repo_dir"):
-                if key in surface_val:
-                    allowed_entries.append(str(surface_val[key]))
+        if surface == "skills" and isinstance(surface_val, dict):
+            active_entries = [str(entry) for entry in manifest.skill_entries()]
+            if any(norm_target == self.normalize_rel(entry) for entry in active_entries):
+                return True
+            allowed_entries = [
+                str(surface_val[key]) for key in ("path", "repo_dir") if key in surface_val
+            ]
+        else:
+            allowed_entries = manifest.surface_paths(surface, include_repo_dir=True)
 
         for entry in allowed_entries:
-            norm_entry = self._normalize_rel(entry)
+            norm_entry = self.normalize_rel(entry)
             if norm_target == norm_entry:
                 return True
             if surface == "skills":
@@ -132,12 +127,13 @@ class IsolatedPatcher:
                     return True
         return False
 
-    def _validated_target(
+    def validated_target(
         self,
         root_dir: Path,
         manifest: HarnessManifest,
         patch: DeclarativePatch,
     ) -> Path:
+        """Validate and resolve a bounded patch target inside ``root_dir``."""
         rel_str = str(patch.target_file).replace("\\", "/")
 
         # Security check: Never edit immutable boundaries or path traversal
@@ -161,14 +157,13 @@ class IsolatedPatcher:
             ) from exc
 
         prompt = manifest.surfaces.get("system_prompt")
-        if isinstance(prompt, dict) and prompt.get("immutable_sections"):
-            declared_prompt = root_resolved / self._normalize_rel(prompt["path"])
+        prompt_rel = manifest.surface_path("system_prompt")
+        if isinstance(prompt, dict) and prompt.get("immutable_sections") and prompt_rel:
+            declared_prompt = root_resolved / self.normalize_rel(prompt_rel)
             if declared_prompt != declared_prompt.resolve():
                 raise ValueError("An immutable prompt must use its canonical path.")
 
-        verification = manifest.surfaces.get("verification_policy")
-        if isinstance(verification, dict):
-            verification = verification.get("path")
+        verification = manifest.surface_path("verification_policy")
         if patch.surface == "verification_policy" or (
             verification and target_path == (root_resolved / verification).resolve()
         ):
@@ -184,16 +179,20 @@ class IsolatedPatcher:
             raise PermissionError("Patch target resolves to a protected path.")
         if not self._is_declared_surface_target(manifest, patch.surface, resolved_rel):
             raise PermissionError("Patch target resolves outside its declared surface.")
-        if resolved_rel != self._normalize_rel(rel_str):
+        if resolved_rel != self.normalize_rel(rel_str):
             raise ValueError("Patch targets must use their declared canonical path.")
         return target_path
 
-    def _apply_patch(self, root_dir: Path, manifest: HarnessManifest, patch: DeclarativePatch) -> None:
-        target_path = self._validated_target(root_dir, manifest, patch)
+    _validated_target = validated_target
+
+    def apply_patch(self, root_dir: Path, manifest: HarnessManifest, patch: DeclarativePatch) -> None:
+        """Apply a validated declarative patch inside ``root_dir``."""
+        target_path = self.validated_target(root_dir, manifest, patch)
         file_format = patch_format(target_path)
         prompt = manifest.surfaces.get("system_prompt")
+        prompt_rel = manifest.surface_path("system_prompt")
         immutable_sections = prompt.get("immutable_sections") if isinstance(prompt, dict) else None
-        if immutable_sections and target_path == (root_dir / prompt["path"]).resolve():
+        if immutable_sections and prompt_rel and target_path == (root_dir / prompt_rel).resolve():
             if not isinstance(immutable_sections, list) or not all(
                 isinstance(section, str) and section.strip() for section in immutable_sections
             ):
@@ -220,6 +219,8 @@ class IsolatedPatcher:
             target_path.write_text(self._render_markdown(original, patch), encoding="utf-8")
         else:
             self._patch_text(target_path, patch)
+
+    _apply_patch = apply_patch
 
     @staticmethod
     def _immutable_section(content: str, name: str) -> str | None:

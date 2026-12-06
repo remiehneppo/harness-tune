@@ -68,6 +68,43 @@ class TestHarnessManifest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 HarnessManifest.load(manifest_file)
 
+    def test_typed_surface_path_accessors_handle_str_list_and_dict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data = {
+                "harness_id": "dict-surfaces",
+                "version": "1.0.0",
+                "surfaces": {
+                    "system_prompt": {"path": "prompts/custom.md", "immutable_sections": ["Safety"]},
+                    "runtime_policy": {"path": "configs/runtime.yaml", "max_steps": 10},
+                    "tool_policy": "configs/tools.yaml",
+                    "skills": {"repo_dir": "skills", "active_skills": ["skills/a/SKILL.md", "skills/b/SKILL.md"]},
+                },
+            }
+            manifest_file = tmp_path / "harness.manifest.json"
+            manifest_file.write_text(json.dumps(data), encoding="utf-8")
+            manifest = HarnessManifest.load(manifest_file)
+
+            self.assertEqual(manifest.surface_path("system_prompt"), "prompts/custom.md")
+            self.assertEqual(manifest.surface_path("runtime_policy"), "configs/runtime.yaml")
+            self.assertEqual(manifest.surface_path("tool_policy"), "configs/tools.yaml")
+            self.assertIsNone(manifest.surface_path("missing", None))
+            self.assertEqual(manifest.surface_paths("skills"), ["skills/a/SKILL.md", "skills/b/SKILL.md"])
+            self.assertEqual(
+                manifest.surface_paths("skills", include_repo_dir=True),
+                ["skills/a/SKILL.md", "skills/b/SKILL.md", "skills"],
+            )
+            self.assertEqual(
+                manifest.iter_all_surface_paths(),
+                [
+                    "prompts/custom.md",
+                    "configs/runtime.yaml",
+                    "configs/tools.yaml",
+                    "skills/a/SKILL.md",
+                    "skills/b/SKILL.md",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,23 +1,26 @@
-"""SWE-bench / SWE-bench Lite adapter."""
+"""Lightweight SWE-bench / SWE-bench Lite synthetic stub adapter for local smoke testing."""
 
 from __future__ import annotations
 import subprocess
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Optional
 from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkTask, BenchmarkSplit
 from harness_tune.agents.base import AbstractCodingAgent
+from harness_tune.core.io_utils import safe_task_workspace
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.trace import ExecutionTrace
 
 
 class SWEBenchAdapter(AbstractBenchmark):
-    """Adapter for SWE-bench and SWE-bench Lite datasets.
+    """Lightweight 4-task synthetic stub for SWE-bench / SWE-bench Lite local smoke tests.
 
-    Focuses on resolving real GitHub issue repositories with automated test verifications.
+    Provides representative issue prompts and deterministic local verification scripts
+    without cloning external GitHub repositories.
     """
 
-    def __init__(self, custom_tasks: List[BenchmarkTask] = None):
+    def __init__(self, custom_tasks: Optional[List[BenchmarkTask]] = None, timeout_sec: int = 180):
         self.custom_tasks = custom_tasks
+        self.timeout_sec = timeout_sec
 
     def get_split(self) -> BenchmarkSplit:
         if self.custom_tasks:
@@ -76,7 +79,7 @@ class SWEBenchAdapter(AbstractBenchmark):
         base.mkdir(parents=True, exist_ok=True)
 
         for task in tasks:
-            task_ws = base / f"run_{task.task_id}"
+            task_ws = safe_task_workspace(base, task.task_id)
             task_ws.mkdir(parents=True, exist_ok=True)
 
             trace = agent.run_task(
@@ -84,13 +87,13 @@ class SWEBenchAdapter(AbstractBenchmark):
                 instruction=task.instruction,
                 workspace_dir=str(task_ws),
                 harness=harness,
+                timeout_sec=task.timeout_sec or self.timeout_sec,
             )
 
             if task.verification_script and trace.passed:
                 try:
                     res = subprocess.run(
-                        task.verification_script,
-                        shell=True,
+                        ["/bin/bash", "-c", task.verification_script],
                         cwd=str(task_ws),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,

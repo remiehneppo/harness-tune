@@ -42,6 +42,29 @@ class TestRegressionGate(unittest.TestCase):
             with self.subTest(baseline=baseline, candidate=candidate):
                 self.assertFalse(self.gate.evaluate(failed, passed, baseline, candidate).accepted)
 
+    def test_reject_held_in_regression_safety_regression_and_apply_tool_penalty(self):
+        base_in = EvaluationMetrics(pass_rate=0.60, total_runs=10, passed_runs=6, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01, safety_violations=0, avg_tool_calls=4.0)
+        base_ho = EvaluationMetrics(pass_rate=0.50, total_runs=10, passed_runs=5, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01, safety_violations=0, avg_tool_calls=4.0)
+
+        cand_in_reg = EvaluationMetrics(pass_rate=0.50, total_runs=10, passed_runs=5, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01)
+        cand_ho_ok = EvaluationMetrics(pass_rate=0.60, total_runs=10, passed_runs=6, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01)
+        res_in = RegressionGate(non_regression_margin=0.25).evaluate(base_in, cand_in_reg, base_ho, cand_ho_ok)
+        self.assertFalse(res_in.accepted)
+        self.assertIn("Held-in regression detected", res_in.reason)
+
+        cand_in_ok = EvaluationMetrics(pass_rate=0.70, total_runs=10, passed_runs=7, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01, safety_violations=1, avg_tool_calls=10.0)
+        res_safety = self.gate.evaluate(base_in, cand_in_ok, base_ho, cand_ho_ok)
+        self.assertFalse(res_safety.accepted)
+        self.assertIn("Safety violation regression detected", res_safety.reason)
+
+        cand_in_clean = EvaluationMetrics(pass_rate=0.70, total_runs=10, passed_runs=7, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01, safety_violations=0, avg_tool_calls=8.0)
+        cand_ho_tools = EvaluationMetrics(pass_rate=0.60, total_runs=10, passed_runs=6, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=0.01, safety_violations=0, avg_tool_calls=14.0)
+        gate_tools = RegressionGate(w_tools=0.5)
+        res_tools = gate_tools.evaluate(base_in, cand_in_clean, base_ho, cand_ho_tools)
+        self.assertTrue(res_tools.accepted)
+        # delta_pass_overall = 0.10 -> 10.0; delta_tools_overall = 10.0 -> -5.0; utility = 5.0
+        self.assertAlmostEqual(res_tools.utility_score, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

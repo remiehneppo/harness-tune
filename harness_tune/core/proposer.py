@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -10,6 +11,8 @@ from harness_tune.core.failure_miner import EvidenceBundle
 from harness_tune.core.fault_localizer import localize_suspects
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.trace import ExecutionTrace
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -87,14 +90,13 @@ class DedicatedProposer:
                     raise RuntimeError(
                         f"Orchestrator proposer '{self.proposer_model_name}' failed: {ex}"
                     ) from ex
-                print(
-                    f"   ⚠️ Orchestrator proposer failed ({ex}); falling back to heuristic proposer."
+                logger.warning(
+                    "Orchestrator proposer failed (%s); falling back to heuristic proposer.",
+                    ex,
                 )
 
         if self.daily_profile:
-            prompt = manifest.surfaces.get("system_prompt")
-            if isinstance(prompt, dict):
-                prompt = prompt["path"]
+            prompt = manifest.surface_path("system_prompt")
             if not prompt or not evidence.clusters or max_proposals < 1:
                 return []
             return [HarnessCandidate(
@@ -118,6 +120,8 @@ class DedicatedProposer:
         max_proposals: int,
     ) -> List[HarnessCandidate]:
         candidates: List[HarnessCandidate] = []
+        runtime_target = manifest.surface_path("runtime_policy", "configs/runtime.yaml") or "configs/runtime.yaml"
+        prompt_target = manifest.surface_path("system_prompt", "prompts/system.md") or "prompts/system.md"
 
         for idx, cluster in enumerate(evidence.clusters[:max_proposals]):
             cid = f"cand_{re.sub(r'[^A-Za-z0-9_]', '_', manifest.model_profile.model_name)}_{idx + 1}"
@@ -132,14 +136,14 @@ class DedicatedProposer:
                         patches=[
                             DeclarativePatch(
                                 surface="runtime_policy",
-                                target_file=manifest.surfaces.get("runtime_policy", "configs/runtime.yaml"),
+                                target_file=runtime_target,
                                 operation="replace_key",
                                 path="max_consecutive_same_tool_errors",
                                 value=2,
                             ),
                             DeclarativePatch(
                                 surface="runtime_policy",
-                                target_file=manifest.surfaces.get("runtime_policy", "configs/runtime.yaml"),
+                                target_file=runtime_target,
                                 operation="replace_key",
                                 path="early_stop_on_repeated_failure",
                                 value=True,
@@ -158,15 +162,8 @@ class DedicatedProposer:
                         evidence_cluster=cluster.cluster_id,
                         patches=[
                             DeclarativePatch(
-                                surface="tool_policy",
-                                target_file=manifest.surfaces.get("tool_policy", "configs/tools.yaml"),
-                                operation="replace_key",
-                                path="error_handling/provide_safe_retry_hint",
-                                value=True,
-                            ),
-                            DeclarativePatch(
                                 surface="system_prompt",
-                                target_file=manifest.surfaces.get("system_prompt", "prompts/system.md"),
+                                target_file=prompt_target,
                                 operation="append_rule",
                                 path="Environment Discipline",
                                 value="Always verify tool dependencies and working directory before executing unfamiliar commands.",
@@ -186,7 +183,7 @@ class DedicatedProposer:
                         patches=[
                             DeclarativePatch(
                                 surface="system_prompt",
-                                target_file=manifest.surfaces.get("system_prompt", "prompts/system.md"),
+                                target_file=prompt_target,
                                 operation="append_rule",
                                 path="Self-Verification Rule",
                                 value="Run compile or test checks on every edited file before claiming completion.",
@@ -206,14 +203,14 @@ class DedicatedProposer:
                         patches=[
                             DeclarativePatch(
                                 surface="runtime_policy",
-                                target_file=manifest.surfaces.get("runtime_policy", "configs/runtime.yaml"),
+                                target_file=runtime_target,
                                 operation="replace_key",
                                 path="max_steps",
                                 value=25,
                             ),
                             DeclarativePatch(
                                 surface="system_prompt",
-                                target_file=manifest.surfaces.get("system_prompt", "prompts/system.md"),
+                                target_file=prompt_target,
                                 operation="append_rule",
                                 path="Exploration Boundary",
                                 value="Limit exploratory reads to at most 4 steps before beginning concrete edits.",
@@ -233,7 +230,7 @@ class DedicatedProposer:
                         patches=[
                             DeclarativePatch(
                                 surface="system_prompt",
-                                target_file=manifest.surfaces.get("system_prompt", "prompts/system.md"),
+                                target_file=prompt_target,
                                 operation="append_rule",
                                 path="Acceptance Verification",
                                 value="Review all task success criteria, write tests to assert behavior, and verify script execution before completing.",
@@ -249,14 +246,7 @@ class DedicatedProposer:
         if not manifest.base_dir:
             return "(no base_dir available)"
 
-        seen_paths: List[str] = []
-        for surface_name, val in manifest.surfaces.items():
-            if isinstance(val, str):
-                seen_paths.append(val)
-            elif isinstance(val, list):
-                for item in val:
-                    if isinstance(item, str):
-                        seen_paths.append(item)
+        seen_paths = manifest.iter_all_surface_paths()
 
         blocks: List[str] = []
         for rel in seen_paths:
@@ -340,6 +330,17 @@ class DedicatedProposer:
                 f"{trace_digest}"
             )
 
+        model_name = manifest.model_profile.model_name
+        safe_model_slug = re.sub(r"[^A-Za-z0-9_]", "_", model_name).strip("_") or "target"
+        prompt_target = manifest.surface_path("system_prompt") or "prompts/system.md"
+        example_op = "append_content" if self.daily_profile else "delete_section"
+        example_path = "" if self.daily_profile else "Codebase Navigation & Architecture Exploration Protocol"
+        example_val = (
+            "Verify outputs against task criteria before finishing."
+            if self.daily_profile
+            else ""
+        )
+
         return (
             "You are the Dedicated Harness Orchestrator optimizing a `pi` coding agent harness.\n"
             "CRITICAL EXECUTION RULES:\n"
@@ -347,7 +348,7 @@ class DedicatedProposer:
             "- Respond ONLY with a single valid JSON object (no markdown commentary outside JSON).\n\n"
             "TARGET WORKER AGENT & MODEL:\n"
             f"- Agent: Pi Coding Agent (`pi` CLI)\n"
-            f"- Model: {manifest.model_profile.model_name} (provider: {manifest.model_profile.provider}, "
+            f"- Model: {model_name} (provider: {manifest.model_profile.provider}, "
             f"thinking_level: {manifest.model_profile.thinking_level or 'default'})\n\n"
             f"{daily_constraints}"
             "ALLOWED EDITABLE SURFACES (relative target_file paths MUST match these exact paths):\n"
@@ -360,7 +361,7 @@ class DedicatedProposer:
             f"{history_block}\n\n"
             "PATCH SCHEMA & DESIGN GUIDELINES:\n"
             f"- Generate between 1 and {max_proposals} distinct candidate proposals.\n"
-            "- Keep `prompts/system.md` concise (< 1000 tokens total) and actionable for a 27B local coding model (arex-2).\n"
+            f"- Keep `{prompt_target}` concise (< 1000 tokens total) and actionable for `{model_name}`.\n"
             "- Prefer surgical patches on the isolated suspect surfaces/sections (`delete_section`, `replace_section`, `append_rule`, `replace_key`) instead of rewriting unrelated non-suspect sections.\n"
             "- Do NOT hardcode task-specific answers or task filenames into the harness.\n"
             "- Allowed patch operations:\n"
@@ -368,11 +369,11 @@ class DedicatedProposer:
             "  * For `.md` files (`system_prompt`, `skills`): `replace_section` (path is heading title), `delete_section` (path is heading title), `append_rule` (path is section heading, value is bullet rule text), `append_content`, or `replace_content`.\n\n"
             "REQUIRED JSON OUTPUT FORMAT:\n"
             "{\n"
-            '  "diagnosis": "Concise root-cause analysis of why arex-2 failed on held-in tasks",\n'
+            f'  "diagnosis": "Concise root-cause analysis of why {model_name} failed on held-in tasks",\n'
             '  "candidates": [\n'
             "    {\n"
-            '      "candidate_id": "cand_arex2_1",\n'
-            f'      "target_model": "{manifest.model_profile.model_name}",\n'
+            f'      "candidate_id": "cand_{safe_model_slug}_1",\n'
+            f'      "target_model": "{model_name}",\n'
             '      "hypothesis": "Why these surgical edits fix the failures without overfitting",\n'
             '      "evidence_cluster": "FC_TIMEOUT",\n'
             '      "expected_gain": "pass_rate",\n'
@@ -380,10 +381,10 @@ class DedicatedProposer:
             '      "patches": [\n'
             "        {\n"
             '          "surface": "system_prompt",\n'
-            '          "target_file": "prompts/system.md",\n'
-            '          "operation": "delete_section",\n'
-            '          "path": "Codebase Navigation & Architecture Exploration Protocol",\n'
-            '          "value": ""\n'
+            f'          "target_file": "{prompt_target}",\n'
+            f'          "operation": "{example_op}",\n'
+            f'          "path": "{example_path}",\n'
+            f'          "value": "{example_val}"\n'
             "        }\n"
             "      ]\n"
             "    }\n"
@@ -392,12 +393,15 @@ class DedicatedProposer:
         )
 
     @staticmethod
-    def _strip_code_fences(raw_text: str) -> str:
+    def strip_code_fences(raw_text: str) -> str:
+        """Strip surrounding Markdown code fences from LLM text output."""
         stripped = raw_text.strip()
         fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", stripped, re.IGNORECASE)
         if fence_match:
             return fence_match.group(1).strip()
         return stripped
+
+    _strip_code_fences = strip_code_fences
 
     def _parse_llm_proposals(
         self,
@@ -405,7 +409,7 @@ class DedicatedProposer:
         default_model: str = "target",
         max_proposals: int = 3,
     ) -> List[HarnessCandidate]:
-        cleaned = self._strip_code_fences(raw_text)
+        cleaned = self.strip_code_fences(raw_text)
         payload: Any = None
 
         try:

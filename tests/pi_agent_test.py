@@ -1,10 +1,13 @@
 """Unit tests for PiCodingAgent NDJSON trace parsing, command isolation, and loop breaking."""
 
+import inspect
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from harness_tune.agents.pi_agent import PiCodingAgent, PiNdjsonTraceParser
+from unittest.mock import patch
+from harness_tune.agents.pi_agent import PiCodingAgent, PiNdjsonTraceParser, PiProcessError
 from harness_tune.core.manifest import HarnessManifest, ModelProfile
 
 
@@ -204,6 +207,22 @@ class TestPiAgent(unittest.TestCase):
             trace = agent.run_task("t1", "Do work", tmp, manifest)
             self.assertFalse(trace.passed)
             self.assertIn("not found in PATH", trace.error_summary or "")
+
+    def test_removed_ssh_host_and_positional_container_prep_args(self):
+        self.assertIsNotNone(PiProcessError)
+        self.assertNotIn("ssh_host", inspect.signature(PiCodingAgent.__init__).parameters)
+        agent = PiCodingAgent(mode="real")
+        self.assertFalse(hasattr(agent, "ssh_host"))
+
+        with patch(
+            "harness_tune.agents.pi_agent.subprocess.run",
+            return_value=subprocess.CompletedProcess(["docker"], 0, stdout="", stderr=""),
+        ) as mock_run:
+            agent._prepare_container_agent_dir("cid_123", "/opt/custom pi", effective_user_profile=True)
+        cmd = mock_run.call_args.args[0]
+        self.assertEqual(cmd[-2:], ["_", "/opt/custom pi"])
+        self.assertNotIn("/opt/custom pi", cmd[5])
+        self.assertIn('"$1/agent_ro/."', cmd[5])
 
 
 if __name__ == "__main__":

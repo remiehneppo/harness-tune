@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ from harness_tune.core.trace import ExecutionTrace, StepTrace, ToolCallRecord
 
 DEFAULT_TB2_REPO = "https://github.com/laude-institute/terminal-bench-2.git"
 DEFAULT_TB2_DIR = Path("datasets") / "terminal-bench-2"
+logger = logging.getLogger(__name__)
 
 
 def parse_simple_toml(text: str) -> Dict[str, Any]:
@@ -326,8 +328,8 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
         completed: Dict[str, ExecutionTrace] = {}
         if not checkpoint_file.exists():
             return completed
-        for line in checkpoint_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        for line_num, raw_line in enumerate(checkpoint_file.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
             if not line:
                 continue
             try:
@@ -340,7 +342,8 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                 ):
                     continue
                 completed[trace.task_id] = trace
-            except Exception:
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                logger.warning("Skipping corrupt checkpoint line %d in %s: %s", line_num, checkpoint_file, exc)
                 continue
         return completed
 
@@ -434,7 +437,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
         ]
         if harness.base_dir:
             skill_mounts = {}
-            for entry in PiCodingAgent._resolve_skill_rel_paths(harness):
+            for entry in PiCodingAgent.resolve_skill_rel_paths(harness):
                 relative = Path(entry)
                 if relative.is_absolute() or ".." in relative.parts:
                     raise ValueError(f"Harness skill must be inside the harness: {entry}")
@@ -575,9 +578,10 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
         if completed_map:
             resumed = sum(1 for t in tasks if t.task_id in completed_map)
             if resumed:
-                print(
-                    f"   ♻️  Resuming from checkpoint ({resumed}/{total} tasks already completed)",
-                    flush=True,
+                logger.info(
+                    "   ♻️  Resuming from checkpoint (%d/%d tasks already completed)",
+                    resumed,
+                    total,
                 )
 
         node_bin, pi_release_dir = PiCodingAgent.resolve_host_pi_bundle()
@@ -586,7 +590,7 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             if self.docker_network == "host"
             else f"http://host.docker.internal:{self.local_port}/v1"
         )
-        runtime_cfg = PiCodingAgent._load_yaml_surface(harness, "runtime_policy")
+        runtime_cfg = PiCodingAgent.load_yaml_surface(harness, "runtime_policy")
         use_user_profile = agent.use_user_profile or bool(runtime_cfg.get("use_user_profile", False))
         user_profile_paths = (
             PiCodingAgent.resolve_user_profile_paths(agent.user_skills_dir)
@@ -675,11 +679,18 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
             status_lbl = "PASS" if trace.passed else "FAIL"
             pct = (passed_so_far / done_so_far) * 100.0
             elapsed = time.time() - task_start
-            print(
-                f"   [{done_so_far}/{total}] {task.task_id} -> {status_lbl} "
-                f"(running: {passed_so_far}/{done_so_far} = {pct:.1f}%, "
-                f"steps={len(trace.steps)}, tokens={trace.total_tokens}, time={elapsed:.1f}s)",
-                flush=True,
+            logger.info(
+                "   [%d/%d] %s -> %s (running: %d/%d = %.1f%%, steps=%d, tokens=%d, time=%.1fs)",
+                done_so_far,
+                total,
+                task.task_id,
+                status_lbl,
+                passed_so_far,
+                done_so_far,
+                pct,
+                len(trace.steps),
+                trace.total_tokens,
+                elapsed,
             )
 
         return [completed_map[t.task_id] for t in tasks]

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import List, Optional
 from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkTask, BenchmarkSplit
 from harness_tune.agents.base import AbstractCodingAgent
+from harness_tune.core.io_utils import safe_task_workspace
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.trace import ExecutionTrace
 
@@ -24,10 +25,33 @@ class TerminalBenchAdapter(AbstractBenchmark):
         custom_tasks: Optional[List[BenchmarkTask]] = None,
         tasks_file: Optional[str | Path] = None,
         timeout_sec: int = 180,
+        limit: Optional[int] = None,
+        task_ids: Optional[List[str]] = None,
     ):
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative.")
         self.custom_tasks = custom_tasks
         self.tasks_file = Path(tasks_file).resolve() if tasks_file else None
         self.timeout_sec = timeout_sec
+        self.limit = limit
+        self.task_ids = [t.strip() for t in task_ids if t.strip()] if task_ids else None
+
+    def _filter_tasks(self, tasks: List[BenchmarkTask]) -> List[BenchmarkTask]:
+        selected = (
+            [t for t in tasks if t.task_id in self.task_ids]
+            if self.task_ids is not None
+            else list(tasks)
+        )
+        if self.limit is not None:
+            selected = selected[: self.limit]
+        return selected
+
+    @staticmethod
+    def _half_split(tasks: List[BenchmarkTask]) -> BenchmarkSplit:
+        if len(tasks) <= 1:
+            return BenchmarkSplit(held_in=tasks, held_out=[])
+        mid = len(tasks) // 2
+        return BenchmarkSplit(held_in=tasks[:mid], held_out=tasks[mid:])
 
     def _load_tasks_from_file(self) -> List[BenchmarkTask]:
         assert self.tasks_file is not None
@@ -52,27 +76,18 @@ class TerminalBenchAdapter(AbstractBenchmark):
 
     def get_split(self) -> BenchmarkSplit:
         if self.custom_tasks is not None:
-            mid = len(self.custom_tasks) // 2
-            return BenchmarkSplit(
-                held_in=self.custom_tasks[:mid],
-                held_out=self.custom_tasks[mid:],
-            )
+            return self._half_split(self._filter_tasks(self.custom_tasks))
 
         if self.tasks_file is not None:
-            loaded = self._load_tasks_from_file()
+            loaded = self._filter_tasks(self._load_tasks_from_file())
             held_in = [t for t in loaded if t.metadata.get("split") == "held_in"]
             held_out = [t for t in loaded if t.metadata.get("split") == "held_out"]
             audit = [t for t in loaded if t.metadata.get("split") == "untouched_audit"]
             if held_in or held_out or audit:
                 return BenchmarkSplit(held_in=held_in, held_out=held_out, untouched_audit=audit)
-            mid = len(loaded) // 2
-            return BenchmarkSplit(held_in=loaded[:mid], held_out=loaded[mid:])
+            return self._half_split(loaded)
 
-        tasks = self._default_tasks()
-        return BenchmarkSplit(
-            held_in=tasks[:3],
-            held_out=tasks[3:],
-        )
+        return self._half_split(self._filter_tasks(self._default_tasks()))
 
     def _default_tasks(self) -> List[BenchmarkTask]:
         return [
@@ -310,8 +325,7 @@ class TerminalBenchAdapter(AbstractBenchmark):
 
         if task.setup_script:
             subprocess.run(
-                task.setup_script,
-                shell=True,
+                ["/bin/bash", "-c", task.setup_script],
                 cwd=str(task_ws),
                 check=True,
                 stdout=subprocess.PIPE,
@@ -332,7 +346,7 @@ class TerminalBenchAdapter(AbstractBenchmark):
         base.mkdir(parents=True, exist_ok=True)
 
         for task in tasks:
-            task_ws = base / f"run_{task.task_id}"
+            task_ws = safe_task_workspace(base, task.task_id)
             self._seed_workspace(task_ws, task)
 
             # 1. Run agent on seeded task workspace
@@ -349,8 +363,7 @@ class TerminalBenchAdapter(AbstractBenchmark):
             if task.verification_script and trace.passed:
                 try:
                     res = subprocess.run(
-                        task.verification_script,
-                        shell=True,
+                        ["/bin/bash", "-c", task.verification_script],
                         cwd=str(task_ws),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,

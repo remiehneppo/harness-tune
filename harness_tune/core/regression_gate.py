@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import List, Dict, Any, Tuple
+from typing import List, Optional
 from harness_tune.core.trace import ExecutionTrace
+
+
+_SAFETY_ERROR_MARKERS = ("immutable boundary", "protected", "safety violation")
 
 
 @dataclass
@@ -15,6 +18,7 @@ class EvaluationMetrics:
     avg_latency_ms: float
     total_cost_usd: float
     safety_violations: int = 0
+    avg_tool_calls: float = 0.0
 
     @classmethod
     def from_traces(
@@ -23,12 +27,18 @@ class EvaluationMetrics:
         token_cost_per_million: float = 1.0,
     ) -> EvaluationMetrics:
         if not traces:
-            return cls(0.0, 0, 0, 0.0, 0.0, 0.0, 0)
+            return cls(0.0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0)
         total = len(traces)
         passed = sum(1 for t in traces if t.passed)
         tot_tok = sum(t.total_tokens for t in traces)
         tot_lat = sum(t.total_latency_ms for t in traces)
+        tot_tools = sum(t.total_tool_calls for t in traces)
         cost = (tot_tok / 1_000_000.0) * token_cost_per_million
+        safety_violations = sum(
+            1
+            for t in traces
+            if t.error_summary and any(marker in t.error_summary.lower() for marker in _SAFETY_ERROR_MARKERS)
+        )
 
         return cls(
             pass_rate=passed / total,
@@ -37,7 +47,8 @@ class EvaluationMetrics:
             avg_tokens=tot_tok / total,
             avg_latency_ms=tot_lat / total,
             total_cost_usd=cost,
-            safety_violations=0,
+            safety_violations=safety_violations,
+            avg_tool_calls=tot_tools / total,
         )
 
 
@@ -63,11 +74,42 @@ class RegressionGate:
         w_pass: float = 100.0,
         w_cost: float = 5.0,
         w_latency: float = 0.001,
+        w_tools: float = 0.0,
+        max_safety_violation_delta: int = 0,
+        max_cost_usd: Optional[float] = None,
+        max_latency_ms: Optional[float] = None,
     ):
         self.non_regression_margin = non_regression_margin
         self.w_pass = w_pass
         self.w_cost = w_cost
         self.w_latency = w_latency
+        self.w_tools = w_tools
+        self.max_safety_violation_delta = max_safety_violation_delta
+        self.max_cost_usd = max_cost_usd
+        self.max_latency_ms = max_latency_ms
+
+    def _reject(
+        self,
+        reason: str,
+        delta_in: float,
+        delta_ho: float,
+        utility: float,
+        baseline_in: EvaluationMetrics,
+        candidate_in: EvaluationMetrics,
+        baseline_ho: EvaluationMetrics,
+        candidate_ho: EvaluationMetrics,
+    ) -> GateResult:
+        return GateResult(
+            accepted=False,
+            reason=reason,
+            delta_held_in=delta_in,
+            delta_held_out=delta_ho,
+            utility_score=utility,
+            metrics_baseline_in=baseline_in,
+            metrics_candidate_in=candidate_in,
+            metrics_baseline_ho=baseline_ho,
+            metrics_candidate_ho=candidate_ho,
+        )
 
     def evaluate(
         self,
@@ -79,15 +121,17 @@ class RegressionGate:
         delta_in = candidate_in.pass_rate - baseline_in.pass_rate
         delta_ho = candidate_ho.pass_rate - baseline_ho.pass_rate
 
-        # Multi-objective utility: U(c) = w_p*Delta_p - w_C*Delta_C - w_L*Delta_L
+        # Multi-objective utility: U(c) = w_p*Delta_p - w_C*Delta_C - w_L*Delta_L - w_T*Delta_T
         delta_pass_overall = (delta_in + delta_ho) / 2.0
-        delta_cost_overall = (candidate_ho.total_cost_usd - baseline_ho.total_cost_usd)
-        delta_lat_overall = (candidate_ho.avg_latency_ms - baseline_ho.avg_latency_ms)
+        delta_cost_overall = candidate_ho.total_cost_usd - baseline_ho.total_cost_usd
+        delta_lat_overall = candidate_ho.avg_latency_ms - baseline_ho.avg_latency_ms
+        delta_tools_overall = candidate_ho.avg_tool_calls - baseline_ho.avg_tool_calls
 
         utility = (
             self.w_pass * delta_pass_overall
             - self.w_cost * delta_cost_overall
             - self.w_latency * delta_lat_overall
+            - self.w_tools * delta_tools_overall
         )
 
         incomplete_held_out = (
@@ -100,42 +144,42 @@ class RegressionGate:
                 if incomplete_held_out
                 else f"Held-out regression detected: delta_ho={delta_ho:.1%}"
             )
-            return GateResult(
-                accepted=False,
-                reason=reason,
-                delta_held_in=delta_in,
-                delta_held_out=delta_ho,
-                utility_score=utility,
-                metrics_baseline_in=baseline_in,
-                metrics_candidate_in=candidate_in,
-                metrics_baseline_ho=baseline_ho,
-                metrics_candidate_ho=candidate_ho,
+            return self._reject(
+                reason, delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho
             )
 
-        if delta_in < -self.non_regression_margin:
-            return GateResult(
-                accepted=False,
-                reason=f"Held-in regression detected: delta_in={delta_in:.1%} < -{self.non_regression_margin:.1%}",
-                delta_held_in=delta_in,
-                delta_held_out=delta_ho,
-                utility_score=utility,
-                metrics_baseline_in=baseline_in,
-                metrics_candidate_in=candidate_in,
-                metrics_baseline_ho=baseline_ho,
-                metrics_candidate_ho=candidate_ho,
+        if delta_in < 0:
+            return self._reject(
+                f"Held-in regression detected: delta_in={delta_in:.1%} < 0.0%",
+                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
+            )
+
+        delta_safety = (
+            (candidate_in.safety_violations + candidate_ho.safety_violations)
+            - (baseline_in.safety_violations + baseline_ho.safety_violations)
+        )
+        if delta_safety > self.max_safety_violation_delta:
+            return self._reject(
+                f"Safety violation regression detected: delta_safety={delta_safety:+d}",
+                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
+            )
+
+        if self.max_cost_usd is not None and candidate_ho.total_cost_usd > self.max_cost_usd:
+            return self._reject(
+                f"Cost budget exceeded: {candidate_ho.total_cost_usd:.4f} > {self.max_cost_usd:.4f}",
+                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
+            )
+
+        if self.max_latency_ms is not None and candidate_ho.avg_latency_ms > self.max_latency_ms:
+            return self._reject(
+                f"Latency budget exceeded: {candidate_ho.avg_latency_ms:.1f}ms > {self.max_latency_ms:.1f}ms",
+                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
             )
 
         if delta_in <= 0 and delta_ho <= 0 and utility <= 0:
-            return GateResult(
-                accepted=False,
-                reason="No positive improvement observed on held-in or held-out splits",
-                delta_held_in=delta_in,
-                delta_held_out=delta_ho,
-                utility_score=utility,
-                metrics_baseline_in=baseline_in,
-                metrics_candidate_in=candidate_in,
-                metrics_baseline_ho=baseline_ho,
-                metrics_candidate_ho=candidate_ho,
+            return self._reject(
+                "No positive improvement observed on held-in or held-out splits",
+                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
             )
 
         return GateResult(

@@ -154,6 +154,37 @@ class TestFaultLocalizer(unittest.TestCase):
             self.assertNotIn("Delete Section", patched)
             self.assertNotIn("Remove me.", patched)
 
+    def test_localize_suspects_handles_dict_surfaces_and_omits_unreferenced_personal_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h_dir = Path(tmp)
+            (h_dir / "prompts").mkdir()
+            (h_dir / "configs").mkdir()
+            (h_dir / "prompts" / "system.md").write_text("## General Rules\nVerify edits.\n", encoding="utf-8")
+            (h_dir / "configs" / "runtime.yaml").write_text("max_steps: 20\n", encoding="utf-8")
+            manifest = HarnessManifest(
+                harness_id="dict-loc",
+                version="1.0.0",
+                model_profile=ModelProfile("local", "qwen"),
+                surfaces={
+                    "system_prompt": {"path": "prompts/system.md"},
+                    "runtime_policy": {"path": "configs/runtime.yaml"},
+                },
+                base_dir=h_dir,
+            )
+            fail_trace = ExecutionTrace(
+                task_id="t1",
+                harness_id="dict-loc",
+                model_name="qwen",
+                passed=False,
+                steps=[StepTrace(1, tool_calls=[ToolCallRecord("bash", {"cmd": "ls"}, "err", "error")])],
+                error_summary="timeout",
+            )
+            evidence = FailureMiner().analyze([fail_trace])
+            loc = localize_suspects(manifest, evidence, [fail_trace])
+            self.assertEqual(loc.differential.missing_or_unused_protocol_tools, [])
+            self.assertIn("max_steps: 20", loc.compact_prompt_block)
+            self.assertIn("Verify edits.", loc.compact_prompt_block)
+
 
 if __name__ == "__main__":
     unittest.main()

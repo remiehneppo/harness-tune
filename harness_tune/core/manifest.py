@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 import fnmatch
-import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from harness_tune.core.io_utils import sha256_file
 
 
 @dataclass
@@ -67,6 +67,59 @@ class HarnessManifest:
         """Decode the manifest's skill selection without validating file paths."""
         return self._decode_skill_entries(self.surfaces.get("skills"))
 
+    def surface_path(self, surface_name: str, default: Optional[str] = None) -> Optional[str]:
+        """Return the primary string path for a surface (handling str or {'path': ...} dicts)."""
+        val = self.surfaces.get(surface_name)
+        if isinstance(val, str):
+            return val
+        if isinstance(val, dict) and isinstance(val.get("path"), str):
+            return val["path"]
+        return default
+
+    def surface_paths(self, surface_name: str, *, include_repo_dir: bool = False) -> List[str]:
+        """Return all declared string paths for ``surface_name``."""
+        return self._extract_surface_paths(
+            surface_name, self.surfaces.get(surface_name), include_repo_dir=include_repo_dir
+        )
+
+    def iter_all_surface_paths(self) -> List[str]:
+        """Return all unique declared surface paths across ``self.surfaces`` in order."""
+        seen: List[str] = []
+        for name, val in self.surfaces.items():
+            for path in self._extract_surface_paths(name, val, include_repo_dir=False):
+                if path not in seen:
+                    seen.append(path)
+        return seen
+
+    @classmethod
+    def _extract_surface_paths(
+        cls, surface_name: str, val: Any, *, include_repo_dir: bool = False
+    ) -> List[str]:
+        paths: List[str] = []
+        if surface_name == "skills":
+            if isinstance(val, dict):
+                paths.extend(p for p in cls._decode_skill_entries(val) if isinstance(p, str))
+                if include_repo_dir:
+                    for key in ("path", "repo_dir"):
+                        if isinstance(val.get(key), str):
+                            paths.append(val[key])
+            elif isinstance(val, str):
+                paths.append(val)
+            elif isinstance(val, list):
+                paths.extend(item for item in val if isinstance(item, str))
+            return paths
+
+        if isinstance(val, str):
+            paths.append(val)
+        elif isinstance(val, list):
+            paths.extend(item for item in val if isinstance(item, str))
+        elif isinstance(val, dict):
+            if isinstance(val.get("path"), str):
+                paths.append(val["path"])
+            if include_repo_dir and isinstance(val.get("repo_dir"), str):
+                paths.append(val["repo_dir"])
+        return paths
+
     @staticmethod
     def _decode_skill_entries(value) -> list:
         if isinstance(value, dict):
@@ -83,16 +136,7 @@ class HarnessManifest:
     def _iter_surface_paths(cls, surfaces: Dict[str, Any]) -> List[str]:
         paths: List[str] = []
         for name, val in surfaces.items():
-            if name == "skills" and isinstance(val, dict):
-                paths.extend(path for path in cls._decode_skill_entries(val) if isinstance(path, str))
-            if isinstance(val, str):
-                paths.append(val)
-            elif isinstance(val, list):
-                for item in val:
-                    if isinstance(item, str):
-                        paths.append(item)
-            elif isinstance(val, dict) and isinstance(val.get("path"), str):
-                paths.append(val["path"])
+            paths.extend(cls._extract_surface_paths(name, val, include_repo_dir=False))
         return paths
 
     @classmethod
@@ -202,6 +246,6 @@ class HarnessManifest:
 def file_digests(path: Path) -> dict[str, str]:
     files = sorted(path.rglob("*")) if path.is_dir() else [path]
     return {
-        str(file.relative_to(path)) if file != path else ".": hashlib.sha256(file.read_bytes()).hexdigest()
+        str(file.relative_to(path)) if file != path else ".": sha256_file(file)
         for file in files if file.is_file()
     }

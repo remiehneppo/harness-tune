@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 import argparse
-import inspect
 import json
+import logging
 import subprocess
 import sys
 import tempfile
@@ -17,6 +17,7 @@ from harness_tune.core.agy_client import AgyCliClient, DEFAULT_AGY_MODEL
 from harness_tune.core.benchmark_review import (
     DEFAULT_SKILL, atomic_write, digest, review_output, target_metadata, write_output_guide,
 )
+from harness_tune.core.io_utils import supports_checkpoint_file
 from harness_tune.core.review_proposals import load_bundle, synthesize
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.proposer import DedicatedProposer
@@ -200,7 +201,12 @@ def build_parser() -> argparse.ArgumentParser:
 def _build_benchmark(args: argparse.Namespace):
     task_ids = [t.strip() for t in args.task_ids.split(",")] if getattr(args, "task_ids", None) else None
     if args.benchmark == "terminal_bench":
-        return TerminalBenchAdapter(tasks_file=args.dataset_path, timeout_sec=args.timeout)
+        return TerminalBenchAdapter(
+            tasks_file=args.dataset_path,
+            timeout_sec=args.timeout,
+            limit=args.limit,
+            task_ids=task_ids,
+        )
     if args.benchmark == "terminal_bench_2_full":
         return TerminalBench2DockerAdapter(
             dataset_dir=args.dataset_path,
@@ -209,7 +215,9 @@ def _build_benchmark(args: argparse.Namespace):
             limit=args.limit,
             task_ids=task_ids,
         )
-    return SWEBenchAdapter()
+    if args.dataset_path:
+        raise ValueError("--dataset-path is not supported by the built-in swe_bench stub.")
+    return SWEBenchAdapter(timeout_sec=args.timeout)
 
 
 def _load_precomputed_baseline(path_str: str) -> tuple[dict[str, list[ExecutionTrace]], str]:
@@ -221,6 +229,8 @@ def _load_precomputed_baseline(path_str: str) -> tuple[dict[str, list[ExecutionT
 
 
 def main() -> int:
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = build_parser()
     args = parser.parse_args()
 
@@ -313,160 +323,161 @@ def _load_approved_candidates(args, manifest) -> None:
         args.approved_candidates = load_bundle(args.proposals, manifest, args.pi_profile)
 
 
+def _run_optimize_command(args, manifest, agent, benchmark) -> int:
+    llm_caller = None
+    approved = getattr(args, "approved_candidates", None)
+    if args.orchestrator == "agy" and approved is None:
+        agy_client = AgyCliClient(
+            default_model=args.proposer_model,
+            timeout_sec=max(120, args.timeout),
+        )
+        llm_caller = agy_client.as_llm_caller()
+
+    proposer = DedicatedProposer(
+        proposer_model_name=args.proposer_model,
+        llm_caller=llm_caller,
+        allow_heuristic_fallback=args.allow_heuristic_fallback,
+        daily_profile=args.pi_profile == "daily",
+    )
+    engine = HarnessEvolutionEngine(
+        agent=agent,
+        benchmark=benchmark,
+        proposer=proposer,
+        output_dir=args.output_dir,
+    )
+    precomputed, identity = (
+        _load_precomputed_baseline(args.baseline_traces)
+        if getattr(args, "baseline_traces", None)
+        else (None, None)
+    )
+    result = engine.run_optimization_cycle(
+        baseline_manifest=manifest,
+        max_proposals=args.max_proposals,
+        max_rounds=args.rounds,
+        precomputed_baseline=precomputed,
+        precomputed_identity=identity,
+        fast_screen_failed_only=args.fast_screen,
+        approved_candidates=approved,
+    )
+    return 0 if result["status"] in ("promoted", "perfect_baseline") else 2
+
+
+def _run_audit_benchmark(args, manifest, agent, benchmark, split, out_dir: Path, eval_fn) -> int:
+    if not split.untouched_audit:
+        raise ValueError("This benchmark selection has no reserved audit tasks.")
+    audit_traces = eval_fn(split.untouched_audit, "untouched_audit")
+    atomic_write(
+        out_dir / "audit_traces.json",
+        json.dumps(
+            {
+                "evaluation_identity": benchmark.evaluation_identity(agent, manifest, split.untouched_audit),
+                "traces": [asdict(trace) for trace in audit_traces],
+                "metrics": asdict(EvaluationMetrics.from_traces(audit_traces)),
+            },
+            indent=2,
+        ),
+    )
+    return 0
+
+
+def _run_benchmark_command(args, manifest, agent, benchmark) -> int:
+    split = benchmark.get_split()
+    out_dir = Path(args.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_file = out_dir / "checkpoint.jsonl"
+    has_checkpoint = supports_checkpoint_file(benchmark)
+
+    print(
+        f"Running benchmark '{args.benchmark}' on harness {manifest.harness_id} "
+        f"(held_in={len(split.held_in)}, held_out={len(split.held_out)})...",
+        flush=True,
+    )
+    write_output_guide(out_dir, audit=args.audit, checkpoint=has_checkpoint)
+
+    def _eval(tasks, subdir):
+        if not tasks:
+            return []
+        if has_checkpoint:
+            return benchmark.run_evaluation(
+                agent=agent, harness=manifest, tasks=tasks,
+                work_base_dir=str(out_dir / subdir), checkpoint_file=ckpt_file,
+            )
+        return benchmark.run_evaluation(
+            agent=agent, harness=manifest, tasks=tasks, work_base_dir=str(out_dir / subdir)
+        )
+
+    if args.audit:
+        return _run_audit_benchmark(args, manifest, agent, benchmark, split, out_dir, _eval)
+
+    review_target = target_metadata(manifest, args.pi_profile)
+    traces_in = _eval(split.held_in, "held_in")
+    traces_ho = _eval(split.held_out, "held_out")
+    all_traces = traces_in + traces_ho
+    held_in_records = [asdict(trace) for trace in traces_in]
+    # A checkpoint replay returns the original measurement records.
+    if has_checkpoint:
+        measurements = sorted(held_in_records, key=lambda record: record["task_id"])
+        run_id = digest({"target": review_target, "held_in": measurements})
+    else:
+        run_id = digest(uuid4().hex)
+
+    metrics_in = EvaluationMetrics.from_traces(traces_in)
+    metrics_ho = EvaluationMetrics.from_traces(traces_ho)
+    metrics_all = EvaluationMetrics.from_traces(all_traces)
+    atomic_write(
+        out_dir / "baseline_traces.json",
+        json.dumps(
+            {
+                "run_id": run_id,
+                "evaluation_identity": benchmark.evaluation_identity(agent, manifest, split.held_in + split.held_out),
+                "held_in": held_in_records,
+                "held_out": [asdict(t) for t in traces_ho],
+                "metrics_in": asdict(metrics_in),
+                "metrics_ho": asdict(metrics_ho),
+                "metrics_overall": asdict(metrics_all),
+            },
+            indent=2,
+        ),
+    )
+    atomic_write(
+        out_dir / "summary.json",
+        json.dumps(
+            {
+                "harness_id": manifest.harness_id,
+                "review_target": review_target,
+                "run_id": run_id,
+                "expected_held_in": len(split.held_in),
+                "benchmark": args.benchmark,
+                "overall_pass_rate": metrics_all.pass_rate,
+                "passed_runs": metrics_all.passed_runs,
+                "total_runs": metrics_all.total_runs,
+                "held_in": asdict(metrics_in),
+                "held_out": asdict(metrics_ho),
+            },
+            indent=2,
+        ),
+    )
+    print(
+        f"\nResults: {metrics_all.passed_runs}/{metrics_all.total_runs} passed "
+        f"({metrics_all.pass_rate:.1%}) | "
+        f"Held-in: {metrics_in.passed_runs}/{metrics_in.total_runs} ({metrics_in.pass_rate:.1%}) | "
+        f"Held-out: {metrics_ho.passed_runs}/{metrics_ho.total_runs} ({metrics_ho.pass_rate:.1%})"
+    )
+    print(f"Saved benchmark reports to: {out_dir}")
+    if args.review:
+        try:
+            review_output(out_dir, args.review_skill, AgyCliClient(default_model=args.review_model, timeout_sec=max(120, args.timeout)))
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+            print(f"Benchmark saved, but review failed: {exc}. Retry with review --output-dir DIR.", file=sys.stderr)
+            return 1
+    return 0
+
+
 def _execute(args, manifest, agent, benchmark) -> int:
     if args.command == "optimize":
-        llm_caller = None
-        approved = getattr(args, "approved_candidates", None)
-        if args.orchestrator == "agy" and approved is None:
-            agy_client = AgyCliClient(
-                default_model=args.proposer_model,
-                timeout_sec=max(120, args.timeout),
-            )
-            llm_caller = agy_client.as_llm_caller()
-
-        proposer = DedicatedProposer(
-            proposer_model_name=args.proposer_model,
-            llm_caller=llm_caller,
-            allow_heuristic_fallback=args.allow_heuristic_fallback,
-            daily_profile=args.pi_profile == "daily",
-        )
-        engine = HarnessEvolutionEngine(
-            agent=agent,
-            benchmark=benchmark,
-            proposer=proposer,
-            output_dir=args.output_dir,
-        )
-
-        precomputed, identity = (
-            _load_precomputed_baseline(args.baseline_traces)
-            if getattr(args, "baseline_traces", None)
-            else (None, None)
-        )
-        result = engine.run_optimization_cycle(
-            baseline_manifest=manifest,
-            max_proposals=args.max_proposals,
-            max_rounds=args.rounds,
-            precomputed_baseline=precomputed,
-            precomputed_identity=identity,
-            fast_screen_failed_only=args.fast_screen,
-            approved_candidates=approved,
-        )
-        return 0 if result["status"] in ("promoted", "perfect_baseline") else 2
-
-    elif args.command == "benchmark":
-        split = benchmark.get_split()
-        out_dir = Path(args.output_dir).resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        ckpt_file = out_dir / "checkpoint.jsonl"
-
-        print(
-            f"Running benchmark '{args.benchmark}' on harness {manifest.harness_id} "
-            f"(held_in={len(split.held_in)}, held_out={len(split.held_out)})...",
-            flush=True,
-        )
-
-        sig = inspect.signature(benchmark.run_evaluation)
-        write_output_guide(out_dir, audit=args.audit, checkpoint="checkpoint_file" in sig.parameters)
-        def _eval(tasks, subdir):
-            if not tasks:
-                return []
-            if "checkpoint_file" in sig.parameters:
-                return benchmark.run_evaluation(
-                    agent=agent,
-                    harness=manifest,
-                    tasks=tasks,
-                    work_base_dir=str(out_dir / subdir),
-                    checkpoint_file=ckpt_file,
-                )
-            return benchmark.run_evaluation(
-                agent=agent,
-                harness=manifest,
-                tasks=tasks,
-                work_base_dir=str(out_dir / subdir),
-            )
-
-        if args.audit:
-            if not split.untouched_audit:
-                raise ValueError("This benchmark selection has no reserved audit tasks.")
-            audit_traces = _eval(split.untouched_audit, "untouched_audit")
-            atomic_write(
-                out_dir / "audit_traces.json",
-                json.dumps({
-                    "evaluation_identity": benchmark.evaluation_identity(agent, manifest, split.untouched_audit),
-                    "traces": [asdict(trace) for trace in audit_traces],
-                    "metrics": asdict(EvaluationMetrics.from_traces(audit_traces)),
-                }, indent=2),
-            )
-            return 0
-
-        review_target = target_metadata(manifest, args.pi_profile)
-        traces_in = _eval(split.held_in, "held_in")
-        traces_ho = _eval(split.held_out, "held_out")
-        all_traces = traces_in + traces_ho
-        held_in_records = [asdict(trace) for trace in traces_in]
-        # A checkpoint replay returns the original measurement records.
-        if "checkpoint_file" in sig.parameters:
-            measurements = sorted(held_in_records, key=lambda record: record["task_id"])
-            run_id = digest({"target": review_target, "held_in": measurements})
-        else:
-            run_id = digest(uuid4().hex)
-
-        metrics_in = EvaluationMetrics.from_traces(traces_in)
-        metrics_ho = EvaluationMetrics.from_traces(traces_ho)
-        metrics_all = EvaluationMetrics.from_traces(all_traces)
-
-        atomic_write(
-            out_dir / "baseline_traces.json",
-            json.dumps(
-                {
-                    "run_id": run_id,
-                    "evaluation_identity": benchmark.evaluation_identity(
-                        agent, manifest, split.held_in + split.held_out
-                    ),
-                    "held_in": held_in_records,
-                    "held_out": [asdict(t) for t in traces_ho],
-                    "metrics_in": asdict(metrics_in),
-                    "metrics_ho": asdict(metrics_ho),
-                    "metrics_overall": asdict(metrics_all),
-                },
-                indent=2,
-            ),
-        )
-        atomic_write(
-            out_dir / "summary.json",
-            json.dumps(
-                {
-                    "harness_id": manifest.harness_id,
-                    "review_target": review_target,
-                    "run_id": run_id,
-                    "expected_held_in": len(split.held_in),
-                    "benchmark": args.benchmark,
-                    "overall_pass_rate": metrics_all.pass_rate,
-                    "passed_runs": metrics_all.passed_runs,
-                    "total_runs": metrics_all.total_runs,
-                    "held_in": asdict(metrics_in),
-                    "held_out": asdict(metrics_ho),
-                },
-                indent=2,
-            ),
-        )
-
-        print(
-            f"\nResults: {metrics_all.passed_runs}/{metrics_all.total_runs} passed "
-            f"({metrics_all.pass_rate:.1%}) | "
-            f"Held-in: {metrics_in.passed_runs}/{metrics_in.total_runs} ({metrics_in.pass_rate:.1%}) | "
-            f"Held-out: {metrics_ho.passed_runs}/{metrics_ho.total_runs} ({metrics_ho.pass_rate:.1%})"
-        )
-        print(f"Saved benchmark reports to: {out_dir}")
-        if args.review:
-            try:
-                review_output(out_dir, args.review_skill, AgyCliClient(default_model=args.review_model, timeout_sec=max(120, args.timeout)))
-            except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
-                print(f"Benchmark saved, but review failed: {exc}. "
-                      "Retry with review --output-dir DIR.", file=sys.stderr)
-                return 1
-        return 0
-
+        return _run_optimize_command(args, manifest, agent, benchmark)
+    if args.command == "benchmark":
+        return _run_benchmark_command(args, manifest, agent, benchmark)
     return 0
 
 

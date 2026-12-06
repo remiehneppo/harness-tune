@@ -64,8 +64,8 @@ def validate_candidate(manifest: HarnessManifest, raw: dict, daily: bool) -> Har
         patch = DeclarativePatch(**item)
         if patch.surface not in {"system_prompt", "skills", "tool_policy"}:
             raise ValueError("Proposals may change only the prompt, skills or tool policy.")
-        original = patcher._validated_target(manifest.base_dir, manifest, patch)
-        relative = Path(patcher._normalize_rel(patch.target_file))
+        original = patcher.validated_target(manifest.base_dir, manifest, patch)
+        relative = Path(patcher.normalize_rel(patch.target_file))
         file_format = patch_format(original)
         if file_format == "yaml":
             operations = {"replace_key", "replace_content"}
@@ -92,11 +92,11 @@ def validate_candidate(manifest: HarnessManifest, raw: dict, daily: bool) -> Har
                 (root / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(original, root / relative)
         for patch in patches:
-            patcher._apply_patch(root, manifest, patch)
+            patcher.apply_patch(root, manifest, patch)
         if daily and any(patch.surface == "tool_policy" for patch in patches):
             DailyPiAgent.selected_tools(
-                DailyPiAgent._read_tools(replace(manifest, base_dir=root)),
-                DailyPiAgent._read_tools(manifest),
+                DailyPiAgent.read_tools(replace(manifest, base_dir=root)),
+                DailyPiAgent.read_tools(manifest),
             )
     return candidate
 
@@ -185,13 +185,9 @@ def synthesize(manifest: HarnessManifest, review_paths: list[Path], output: Path
         raise ValueError("Supply one to eight distinct reviews with at least one finding.")
     editable = {}
     for name in ("system_prompt", "skills", "tool_policy"):
-        value = manifest.surfaces.get(name)
-        entries = manifest.skill_entries() if name == "skills" else []
-        if isinstance(value, dict) and not (name == "skills" and target["pi_profile"] == "daily"):
-            entries += [value.get("path"), value.get("repo_dir")]
-        elif name != "skills":
-            entries = value if isinstance(value, list) else [value]
-        paths = [entry for entry in entries if isinstance(entry, str) and not manifest.is_protected(entry)]
+        include_repo = not (name == "skills" and target["pi_profile"] == "daily")
+        entries = manifest.surface_paths(name, include_repo_dir=include_repo)
+        paths = [entry for entry in entries if not manifest.is_protected(entry)]
         if paths:
             editable[name] = paths
     patch_fields = ["surface", "target_file", "operation", "path", "value"]

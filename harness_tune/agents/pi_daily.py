@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import os
@@ -17,7 +16,8 @@ from urllib.parse import urlsplit
 import yaml
 
 from harness_tune.agents.base import CandidateEvaluationError
-from harness_tune.agents.pi_agent import PiCodingAgent, PiProcessError
+from harness_tune.agents.pi_agent import PiCodingAgent, PiProcessError, PiRunOptions
+from harness_tune.core.io_utils import sha256_file
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.trace import ExecutionTrace
 
@@ -42,12 +42,7 @@ def tree_identity(root: Path) -> dict:
         if path.is_symlink():
             result[key] = ["link", os.readlink(path)]
         elif path.is_file():
-            with path.open("rb") as stream:
-                hasher = hashlib.sha256()
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    hasher.update(chunk)
-                digest = hasher.hexdigest()
-            result[key] = [digest, path.stat().st_mode & 0o111]
+            result[key] = [sha256_file(path), path.stat().st_mode & 0o111]
         elif path.is_dir():
             result[key] = ["dir"]
     return result
@@ -211,7 +206,7 @@ class DailyPiAgent(PiCodingAgent):
         self._snapshot_resource(PROBE, root / "probe.mjs", "/evaluation/pi_daily_probe.mjs")
         self._baseline = manifest.evaluation_identity()
         self._prompt = self._read_prompt(manifest)
-        self._tools = self._read_tools(manifest)
+        self._tools = self.read_tools(manifest)
         self._skill_entries = manifest.skill_entries()
         self._skills = self._skill_files(manifest)
         self._skill_targets = {}
@@ -396,17 +391,18 @@ class DailyPiAgent(PiCodingAgent):
 
     @classmethod
     def _read_prompt(cls, manifest):
-        if "system_prompt" not in manifest.surfaces:
+        rel = manifest.surface_path("system_prompt")
+        if rel is None:
             return ""
-        entry = manifest.surfaces["system_prompt"]
-        return cls._surface_file(manifest, entry["path"] if isinstance(entry, dict) else entry).read_text()
+        return cls._surface_file(manifest, rel).read_text()
 
     @classmethod
-    def _read_tools(cls, manifest):
-        if "tool_policy" not in manifest.surfaces:
+    def read_tools(cls, manifest):
+        """Load and validate the manifest's YAML tool_policy surface."""
+        rel = manifest.surface_path("tool_policy")
+        if rel is None:
             return {}
-        entry = manifest.surfaces["tool_policy"]
-        path = cls._surface_file(manifest, entry["path"] if isinstance(entry, dict) else entry)
+        path = cls._surface_file(manifest, rel)
         try:
             policy = yaml.safe_load(path.read_text())
         except yaml.YAMLError as exc:
@@ -416,6 +412,8 @@ class DailyPiAgent(PiCodingAgent):
         if not isinstance(policy, dict):
             raise ValueError("Daily Pi tool policy must be a YAML mapping.")
         return policy
+
+    _read_tools = read_tools
 
     @classmethod
     def _skill_files(cls, manifest):
@@ -546,7 +544,7 @@ class DailyPiAgent(PiCodingAgent):
         prompt = self._read_prompt(manifest)
         if not prompt.startswith(self._prompt):
             raise ValueError("Daily Pi system prompt patches must append to the manifest prompt.")
-        policy = self._read_tools(manifest)
+        policy = self.read_tools(manifest)
         tools = self.selected_tools(policy, self._tools)
         if tools is not None:
             inventories = [
@@ -580,9 +578,17 @@ class DailyPiAgent(PiCodingAgent):
             )
             try:
                 steps, passed, tokens, output, error = self._run_real_pi_json(
-                    cmd=command, workspace=None, env={}, timeout_sec=timeout_sec, max_steps=0,
-                    max_tool_errors=0, early_stop_on_repeated_failure=False, fail_on_infrastructure_error=True,
-                    required_event="daily_runtime_ready",
+                    cmd=command,
+                    workspace=None,
+                    env={},
+                    options=PiRunOptions(
+                        timeout_sec=timeout_sec,
+                        max_steps=0,
+                        max_tool_errors=0,
+                        early_stop_on_repeated_failure=False,
+                        fail_on_infrastructure_error=True,
+                        required_event="daily_runtime_ready",
+                    ),
                 )
             except PiProcessError as exc:
                 if exc.returncode == 79:

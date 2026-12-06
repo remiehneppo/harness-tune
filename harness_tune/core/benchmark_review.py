@@ -6,11 +6,11 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import yaml
 
 from harness_tune.core.agy_client import AgyCliClient
+from harness_tune.core.io_utils import atomic_write, stable_digest as digest
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.proposer import DedicatedProposer
 
@@ -36,10 +36,6 @@ Review Standards for measurement reliability and Spec for alignment with the ben
 Record each finding with severity, evidence, and impact, and state which conclusions need more evidence.
 {scope}
 """
-
-
-def digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def manifest_fingerprint(manifest: HarnessManifest) -> str:
@@ -74,17 +70,6 @@ def write_output_guide(output: Path, *, audit: bool, checkpoint: bool) -> None:
             handle.write(GUIDE.format(artifacts="\n".join(artifacts), scope=scope))
     except FileExistsError:
         pass
-
-
-def atomic_write(path: Path, content: str) -> None:
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
-            handle.write(content)
-            handle.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
 
 
 def read_json(path: Path):
@@ -189,7 +174,7 @@ def validate_findings(findings, task_ids: set[str]) -> None:
 
 
 def agy_json(client: AgyCliClient, prompt: str) -> dict:
-    return json.loads(DedicatedProposer._strip_code_fences(client.generate(prompt).text))
+    return json.loads(DedicatedProposer.strip_code_fences(client.generate(prompt).text))
 
 
 def review_output(output: Path, skill_path: Path, client: AgyCliClient) -> None:

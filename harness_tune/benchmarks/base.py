@@ -3,9 +3,8 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
-import hashlib
-import json
 from typing import List, Dict, Any, Optional
+from harness_tune.core.io_utils import stable_digest
 from harness_tune.core.trace import ExecutionTrace
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.agents.base import AbstractCodingAgent
@@ -74,7 +73,3 @@ class AbstractBenchmark(ABC):
             "harness": harness.evaluation_identity(),
             "tasks": [self.task_identity(task) for task in tasks],
         })
-
-
-def stable_digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()

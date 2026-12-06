@@ -8,6 +8,7 @@ from pathlib import Path
 
 from harness_tune.core.manifest import HarnessManifest, ModelProfile
 from harness_tune.core.proposer import DedicatedProposer
+from harness_tune.core.registry import HarnessRegistry
 from harness_tune.agents.pi_agent import PiCodingAgent
 from harness_tune.benchmarks.terminal_bench import TerminalBenchAdapter
 from harness_tune.benchmarks.base import BenchmarkTask
@@ -117,6 +118,27 @@ class TestHarnessEvolutionEngine(unittest.TestCase):
             # Verify promoted harness in separate directory received the new rules
             promoted_prompt = (Path(result["promoted_dir"]) / "prompts" / "system.md").read_text()
             self.assertIn("Environment Discipline", promoted_prompt)
+
+    def test_corrupt_verification_policy_and_lineage_raise_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "configs").mkdir()
+            (root / "configs" / "verification.yaml").write_text(": [unclosed\n", encoding="utf-8")
+            manifest = HarnessManifest(
+                harness_id="corrupt-vp",
+                version="1.0.0",
+                model_profile=ModelProfile("local", "arex-2"),
+                surfaces={"verification_policy": "configs/verification.yaml"},
+                base_dir=root,
+            )
+            with self.assertRaises(ValueError):
+                HarnessEvolutionEngine._load_gate_from_manifest(manifest)
+
+            reg_dir = root / "registry"
+            reg_dir.mkdir()
+            (reg_dir / "lineage.json").write_text("{corrupt json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                HarnessRegistry(reg_dir)
 
 
 if __name__ == "__main__":

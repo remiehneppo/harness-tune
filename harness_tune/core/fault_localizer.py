@@ -281,7 +281,21 @@ def _extract_skill_name_from_path(path_str: str) -> Optional[str]:
     return parts[-1] if parts else None
 
 
-def compute_differential_attribution(traces: Sequence[ExecutionTrace]) -> DifferentialReport:
+def _detect_referenced_protocol_tools(system_prompt_text: str) -> List[str]:
+    """Infer optional protocol tools referenced in the active system prompt."""
+    low = system_prompt_text.lower()
+    expected: List[str] = []
+    if "codegraph" in low:
+        expected.append("codegraph_*")
+    if "beads" in low or "`bd " in low or "bd cli" in low:
+        expected.append("bd (beads)")
+    return expected
+
+
+def compute_differential_attribution(
+    traces: Sequence[ExecutionTrace],
+    expected_protocol_tools: Optional[Sequence[str]] = None,
+) -> DifferentialReport:
     """Compute Pass-vs-Fail behavioral contrasts across held-in traces."""
     passed = [t for t in traces if t.passed]
     failed = [t for t in traces if not t.passed]
@@ -338,11 +352,14 @@ def compute_differential_attribution(traces: Sequence[ExecutionTrace]) -> Differ
 
     zero_tool_failures = sum(1 for t in failed if t.total_tool_calls == 0)
 
+    expected = set(expected_protocol_tools or ())
     unused_protocol_tools: List[str] = []
-    if failed:
-        if not any(k.startswith("codegraph_") for k in tool_usage_counts):
+    if failed and expected:
+        if "codegraph_*" in expected and not any(k.startswith("codegraph_") for k in tool_usage_counts):
             unused_protocol_tools.append("codegraph_*")
-        if not any("bd " in json.dumps(tc.arguments) for t in failed for s in t.steps for tc in s.tool_calls):
+        if "bd (beads)" in expected and not any(
+            "bd " in json.dumps(tc.arguments) for t in failed for s in t.steps for tc in s.tool_calls
+        ):
             unused_protocol_tools.append("bd (beads)")
 
     return DifferentialReport(
@@ -397,13 +414,10 @@ def _format_trace_slice(trace: ExecutionTrace) -> str:
 def _estimate_full_dump_chars(manifest: HarnessManifest, evidence: EvidenceBundle, traces: Sequence[ExecutionTrace]) -> int:
     total = len(evidence.summary())
     if manifest.base_dir:
-        for val in manifest.surfaces.values():
-            paths = [val] if isinstance(val, str) else (val if isinstance(val, list) else [])
-            for rel in paths:
-                if isinstance(rel, str):
-                    p = (manifest.base_dir / rel).resolve()
-                    if p.exists() and p.is_file():
-                        total += min(2500, len(p.read_text(encoding="utf-8", errors="replace")))
+        for rel in manifest.iter_all_surface_paths():
+            p = (manifest.base_dir / rel).resolve()
+            if p.exists() and p.is_file():
+                total += min(2500, len(p.read_text(encoding="utf-8", errors="replace")))
     for t in traces:
         total += 220 + min(400, len(t.verifier_output or ""))
         for s in t.steps[:8]:
@@ -417,7 +431,15 @@ def localize_suspects(
     traces: Sequence[ExecutionTrace],
 ) -> LocalizedContext:
     """Isolate suspect surfaces, prompt sections, and failure windows for the proposer."""
-    diff = compute_differential_attribution(traces)
+    sys_rel = manifest.surface_path("system_prompt")
+    sys_text = ""
+    if sys_rel and manifest.base_dir:
+        sys_path = (manifest.base_dir / sys_rel).resolve()
+        if sys_path.exists():
+            sys_text = sys_path.read_text(encoding="utf-8", errors="replace")
+
+    expected_protocol_tools = _detect_referenced_protocol_tools(sys_text)
+    diff = compute_differential_attribution(traces, expected_protocol_tools=expected_protocol_tools)
 
     suspect_surfaces: List[str] = []
     for c in evidence.clusters:
@@ -454,13 +476,6 @@ def localize_suspects(
 
     # Section-level suspect detection on system_prompt
     suspect_sections: List[str] = []
-    sys_rel = manifest.surfaces.get("system_prompt")
-    sys_text = ""
-    if isinstance(sys_rel, str) and manifest.base_dir:
-        sys_path = (manifest.base_dir / sys_rel).resolve()
-        if sys_path.exists():
-            sys_text = sys_path.read_text(encoding="utf-8", errors="replace")
-
     sections = parse_markdown_sections(sys_text) if sys_text else []
     for sec in sections:
         sec_low = (sec.title + "\n" + sec.body).lower()
@@ -498,20 +513,22 @@ def localize_suspects(
 
     surface_blocks: List[str] = []
     for s_name, val in manifest.surfaces.items():
-        if isinstance(val, list):
+        if s_name == "skills" or isinstance(val, list):
+            outline_paths = manifest.surface_paths(s_name)
             surface_blocks.append(
-                f"--- SURFACE `{s_name}` (LIST OUTLINE: {val}; skills read in failed runs: {diff.skills_read_in_fail or 'none'}) ---"
+                f"--- SURFACE `{s_name}` (LIST OUTLINE: {outline_paths}; skills read in failed runs: {diff.skills_read_in_fail or 'none'}) ---"
             )
             continue
-        if not isinstance(val, str) or not manifest.base_dir:
+        rel_path = manifest.surface_path(s_name)
+        if not rel_path or not manifest.base_dir:
             continue
-        fpath = (manifest.base_dir / val).resolve()
+        fpath = (manifest.base_dir / rel_path).resolve()
         content = fpath.read_text(encoding="utf-8", errors="replace") if fpath.exists() else "(missing)"
 
         if s_name not in suspect_surfaces:
             keys_preview = [ln.strip() for ln in content.splitlines() if ln.strip() and not ln.strip().startswith("#")][:8]
             surface_blocks.append(
-                f"--- NON-SUSPECT SURFACE `{s_name}` ({val}) [OUTLINE ONLY] ---\n"
+                f"--- NON-SUSPECT SURFACE `{s_name}` ({rel_path}) [OUTLINE ONLY] ---\n"
                 + "\n".join(keys_preview)
             )
             continue
@@ -524,12 +541,12 @@ def localize_suspects(
                 else:
                     sec_out.append(f"[NON-SUSPECT SECTION OUTLINE]: {'#' * max(1, sec.level)} {sec.title}")
             surface_blocks.append(
-                f"--- SUSPECT SURFACE `system_prompt` ({val}) ---\n" + "\n\n".join(sec_out)
+                f"--- SUSPECT SURFACE `system_prompt` ({rel_path}) ---\n" + "\n\n".join(sec_out)
             )
         else:
             if len(content) > 2200:
                 content = content[:2200] + "\n...[truncated]..."
-            surface_blocks.append(f"--- SUSPECT SURFACE `{s_name}` ({val}) ---\n{content}")
+            surface_blocks.append(f"--- SUSPECT SURFACE `{s_name}` ({rel_path}) ---\n{content}")
 
     parts.append("LOCALIZED HARNESS SURFACES:\n" + "\n\n".join(surface_blocks))
 

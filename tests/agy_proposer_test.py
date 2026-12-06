@@ -145,6 +145,57 @@ class TestAgyClientAndProposer(unittest.TestCase):
             self.assertEqual(cands[0].candidate_id, "cand_arex2_1")
             self.assertEqual(cands[0].patches[0].target_file, "prompts/system.md")
 
+    def test_proposer_handles_dict_surfaces_custom_model_and_skips_unread_tool_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h_dir = Path(tmp)
+            (h_dir / "prompts").mkdir()
+            (h_dir / "configs").mkdir()
+            (h_dir / "prompts" / "custom_agent.md").write_text("# Custom Prompt Body\n", encoding="utf-8")
+            (h_dir / "configs" / "rt.yaml").write_text("max_steps: 20\n", encoding="utf-8")
+
+            manifest = HarnessManifest(
+                harness_id="custom-dict-harness",
+                version="1.0.0",
+                model_profile=ModelProfile("anthropic", "claude-sonnet-4"),
+                surfaces={
+                    "system_prompt": {"path": "prompts/custom_agent.md"},
+                    "runtime_policy": {"path": "configs/rt.yaml"},
+                },
+                base_dir=h_dir,
+            )
+
+            fail_trace = ExecutionTrace(
+                task_id="task_dep",
+                harness_id="custom-dict-harness",
+                model_name="claude-sonnet-4",
+                passed=False,
+                steps=[
+                    StepTrace(
+                        step_number=1,
+                        tool_calls=[
+                            ToolCallRecord("bash", {"command": "missing_bin"}, "bash: missing_bin: command not found", "error")
+                        ],
+                    )
+                ],
+                error_summary="command not found",
+            )
+            evidence = FailureMiner().analyze([fail_trace])
+            proposer = DedicatedProposer(proposer_model_name="heuristic", use_fault_localization=False)
+
+            heuristic_cands = proposer.propose(manifest=manifest, evidence=evidence, max_proposals=2)
+            self.assertTrue(heuristic_cands)
+            for cand in heuristic_cands:
+                for patch_item in cand.patches:
+                    self.assertIsInstance(patch_item.target_file, str)
+                    self.assertNotEqual(patch_item.path, "error_handling/provide_safe_retry_hint")
+            self.assertEqual(heuristic_cands[0].patches[0].target_file, "prompts/custom_agent.md")
+
+            prompt = proposer._build_prompt(manifest=manifest, evidence=evidence, max_proposals=1, traces=[fail_trace])
+            self.assertIn("# Custom Prompt Body", prompt)
+            self.assertIn("prompts/custom_agent.md", prompt)
+            self.assertIn("claude-sonnet-4", prompt)
+            self.assertNotIn("arex-2", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

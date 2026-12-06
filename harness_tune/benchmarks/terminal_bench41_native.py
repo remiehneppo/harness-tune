@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import inspect
+import logging
 import sys
 import json
 import os
@@ -18,11 +19,14 @@ import stat
 import subprocess
 import tempfile
 
-from harness_tune.agents.pi_agent import PiCodingAgent
+from harness_tune.agents.pi_agent import PiCodingAgent, PiNdjsonTraceParser
 from harness_tune.benchmarks.base import stable_digest
 from harness_tune.benchmarks import native_model_relay
 from harness_tune.benchmarks.native_model_relay import Endpoint, EndpointUnavailable, model_relay
 from harness_tune.benchmarks.terminal_bench2_docker import parse_simple_toml
+from harness_tune.core.io_utils import atomic_write_json, sha256_file
+
+logger = logging.getLogger(__name__)
 
 VERSION = "4.1.0"
 REVISION = "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440"
@@ -91,15 +95,7 @@ def run(command, timeout, *, env=None):
 
 
 def write_json(path, payload):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
-        temporary = Path(file.name)
-        try:
-            json.dump(payload, file, indent=2)
-            file.write("\n")
-            file.flush()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    atomic_write_json(path, payload)
 
 
 def resolve_dataset(cache, supplied=None):
@@ -128,12 +124,8 @@ def digest_tree(root, *, permissions=False):
         if stat.S_ISLNK(mode):
             entries.append((relative, "symlink", os.readlink(path)))
         elif stat.S_ISREG(mode):
-            with path.open("rb") as file:
-                digest = hashlib.sha256()
-                for chunk in iter(lambda: file.read(1024 * 1024), b""):
-                    digest.update(chunk)
             entries.append((relative, stat.S_IMODE(mode) if permissions else bool(mode & stat.S_IXUSR),
-                            digest.hexdigest()))
+                            sha256_file(path)))
         elif stat.S_ISDIR(mode) and permissions:
             entries.append((relative, stat.S_IMODE(mode)))
         elif not stat.S_ISDIR(mode):
@@ -479,7 +471,8 @@ def run_task(task, metadata, agent, manifest, cache, out, timeout, previous):
     root = base_root(cache)
     identity = stable_digest({
         "runner": [hashlib.sha256(Path(path).read_bytes()).hexdigest()
-                   for path in (__file__, inspect.getfile(PiCodingAgent), native_model_relay.__file__)],
+                   for path in (__file__, inspect.getfile(PiCodingAgent),
+                                inspect.getfile(PiNdjsonTraceParser), native_model_relay.__file__)],
         "dataset": REVISION, "task": metadata["digest"], "recipe": recipe,
         "harness": manifest.evaluation_identity(), "endpoint": [endpoint.url, endpoint.compat, endpoint.api, endpoint.modalities],
         "timeout": timeout, "thinking": agent.thinking_level,
@@ -532,7 +525,7 @@ def evaluate(args, manifest, agent):
                 result = {"status": "infrastructure_error", "reason": str(exc)}
             row = {**result, "task_id": task.name}
             rows.append(row)
-            print(f"{task.name}: {row['status']}" + (f" ({row['reason']})" if "reason" in row else ""), flush=True)
+            logger.info("%s: %s%s", task.name, row["status"], f" ({row['reason']})" if "reason" in row else "")
         counts = {status: sum(row["status"] == status for row in rows)
                   for status in ("passed", "failed", "infrastructure_error", "blocked")}
         graded = counts["passed"] + counts["failed"]
@@ -544,5 +537,5 @@ def evaluate(args, manifest, agent):
             "coverage": graded / 66, "tasks": rows,
         }
         write_json(out / "native-report.json", report)
-    print(f"Native results: {counts['passed']}/{graded} passed, {graded}/66 coverage. {out / 'native-report.json'}")
+    logger.info("Native results: %s/%s passed, %s/66 coverage. %s", counts["passed"], graded, graded, out / "native-report.json")
     return 0

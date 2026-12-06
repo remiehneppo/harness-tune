@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 
 from harness_tune.agents.base import AbstractCodingAgent
+from harness_tune.benchmarks.base import BenchmarkTask
+from harness_tune.benchmarks.swe_bench import SWEBenchAdapter
 from harness_tune.benchmarks.terminal_bench import TerminalBenchAdapter
 from harness_tune.core.manifest import HarnessManifest, ModelProfile
 from harness_tune.core.trace import ExecutionTrace
@@ -115,6 +117,34 @@ class TestTerminalBenchFixtures(unittest.TestCase):
             traces = self.adapter.run_evaluation(_CorrectReferenceAgent(), self.manifest, all_tasks, tmp)
             for t in traces:
                 self.assertTrue(t.passed, f"{t.task_id} failed: {t.verifier_output}")
+
+    def test_rejects_path_traversal_task_ids_and_honors_filters_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_id in ("../escape", "nested/task", ".."):
+                bad_task = BenchmarkTask(bad_id, "tb", "bad")
+                with self.subTest(adapter="terminal_bench", bad_id=bad_id), self.assertRaises(ValueError):
+                    self.adapter.run_evaluation(_NoOpAgent(), self.manifest, [bad_task], tmp)
+                with self.subTest(adapter="swe_bench", bad_id=bad_id), self.assertRaises(ValueError):
+                    SWEBenchAdapter().run_evaluation(_NoOpAgent(), self.manifest, [bad_task], tmp)
+
+        filtered = TerminalBenchAdapter(
+            task_ids=["tb_002_dependency_install", "tb_005_network_config", "tb_006_dockerfile_fix"],
+            limit=2,
+        ).get_split()
+        selected_ids = [t.task_id for t in filtered.held_in + filtered.held_out]
+        self.assertEqual(selected_ids, ["tb_002_dependency_install", "tb_005_network_config"])
+
+        seen_timeouts = []
+
+        class _TimeoutProbeAgent(AbstractCodingAgent):
+            def run_task(self, task_id, instruction, workspace_dir, harness, timeout_sec=120):
+                seen_timeouts.append(timeout_sec)
+                return ExecutionTrace(task_id=task_id, harness_id=harness.harness_id, model_name="test", passed=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            swe = SWEBenchAdapter(timeout_sec=42)
+            swe.run_evaluation(_TimeoutProbeAgent(), self.manifest, [BenchmarkTask("swe_1", "swe", "x", timeout_sec=0)], tmp)
+            self.assertEqual(seen_timeouts, [42])
 
 
 if __name__ == "__main__":
