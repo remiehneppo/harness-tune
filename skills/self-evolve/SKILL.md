@@ -10,6 +10,5 @@ description: Protocol for worker agent to submit execution traces and consume pr
 - Include pass/fail status, step count, and any unrecovered errors.
 
 ## When to Refresh Harness
-- If the harness registry emits a promoted version matching this agent's model profile, reload the active `HarnessManifest`.
-
-> **Note:** `trace.submit` and registry event emission describe the planned Phase 2 MCP Server control plane in `docs/HARNESS_FRAMEWORK.md`. Local runs currently execute via `python3 -m harness_tune.cli`.
+- If the harness registry emits a promoted version (check `lineage://{harness_id}` or `harness://{id}/{version}`), reload the active `HarnessManifest`.
+- Start the stdio MCP control plane via `python3 -m harness_tune.cli mcp-server --state-dir ./.harness_mcp_state`.

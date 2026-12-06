@@ -429,6 +429,10 @@ class HarnessEvolutionEngine:
             utility=gate_res.utility_score,
             hypothesis=cand.hypothesis,
             promoted=False,
+            avg_latency_ms=metrics_cand_ho.avg_latency_ms,
+            total_cost_usd=metrics_cand_ho.total_cost_usd,
+            avg_tool_calls=metrics_cand_ho.avg_tool_calls,
+            safety_violations=metrics_cand_in.safety_violations + metrics_cand_ho.safety_violations,
         )
         history_entry = {
             "round": round_idx,

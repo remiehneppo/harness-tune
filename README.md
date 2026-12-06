@@ -30,10 +30,16 @@ Hệ thống cho phép vận hành **Pi Coding Agent** (`pi`) trên thiết bị
 │   │   ├── manifest.py            # HarnessManifest & typed surfaces validation
 │   │   ├── patcher.py             # Isolated declarative patcher
 │   │   ├── proposer.py            # Dedicated Proposer model integration
-│   │   ├── registry.py            # Version lineage & history store
-│   │   ├── regression_gate.py     # Statistical non-regression evaluation
+│   │   ├── registry.py            # Version lineage, Pareto archive & specialist branches
+│   │   ├── regression_gate.py     # Statistical non-regression gate & paired bootstrap
 │   │   ├── review_proposals.py    # Review-to-proposal bundle synthesis & validation
+│   │   ├── rollout.py             # Progressive canary rollout (1%->5%->100%) & auto-rollback
+│   │   ├── statistics.py          # Deterministic paired bootstrap test
 │   │   └── trace.py               # Trace recording & step data structures
+│   ├── mcp/
+│   │   ├── server.py              # Stdio JSON-RPC 2.0 MCP server (8 tools, 5 resources)
+│   │   ├── handlers.py            # MCP tool execution handlers
+│   │   └── store.py               # Path-validated atomic control-plane state store
 │   ├── agents/
 │   │   ├── base.py                # AbstractCodingAgent
 │   │   ├── pi_agent.py            # Pi Coding Agent adapter (host & Docker container NDJSON)
@@ -45,12 +51,12 @@ Hệ thống cho phép vận hành **Pi Coding Agent** (`pi`) trên thiết bị
 │   │   ├── base.py                # AbstractBenchmark interface
 │   │   ├── native_model_relay.py  # Host-side credential relay for native trials
 │   │   ├── pi_daily.py            # Frozen fixture & sandboxed verifier for Daily Pi
-│   │   ├── swe_bench.py           # Lightweight 4-task synthetic SWE-bench local smoke stub
+│   │   ├── swe_bench.py           # SWE-bench JSON/JSONL dataset, git checkout & predictions.jsonl
 │   │   ├── terminal_bench.py      # Terminal-Bench-2.0 light suite (6 seeded tasks)
 │   │   ├── terminal_bench2_docker.py # Official Terminal-Bench 2.0 Docker adapter (89 tasks)
 │   │   └── terminal_bench41_native.py # Native Linux/Bubblewrap Terminal-Bench 4.1 runner (66 tasks)
 │   ├── engine.py                  # End-to-end HarnessEvolutionEngine (multi-round + resume)
-│   └── cli.py                     # CLI entrypoint (`benchmark`, `optimize`, `review`, `propose-from-reviews`)
+│   └── cli.py                     # CLI entrypoint (`benchmark`, `optimize`, `review`, `propose-from-reviews`, `mcp-server`)
 ├── templates/
 │   └── pi_agent_harness/          # Template harness tinh gọn chuẩn cho Pi Coding Agent
 └── tests/                         # Unit tests
@@ -147,6 +153,14 @@ python3 -m harness_tune.cli optimize \
   python3 -m harness_tune.cli propose-from-reviews --manifest configs/harness.manifest.json --review ./tb2_full_baseline/review.md --output-dir ./proposals_out
   python3 -m harness_tune.cli optimize --manifest configs/harness.manifest.json --proposals ./proposals_out/proposals.json --output-dir ./scored_out
   ```
+
+### Control Plane MCP Server, Pareto Archive & Canary Rollout
+- Khởi chạy MCP Server qua stdio (JSON-RPC 2.0):
+  ```bash
+  python3 -m harness_tune.cli mcp-server --state-dir ./.harness_mcp_state
+  ```
+- Hỗ trợ đầy đủ 8 tools (`trace.submit`, `failures.mine`, `candidate.propose`, `candidate.materialize`, `benchmark.run`, `candidate.compare` dùng paired bootstrap, `candidate.promote` hỗ trợ Pareto/canary `1% -> 5% -> 100%` kèm SLO auto-rollback, `candidate.rollback`) và 5 resources (`harness://{id}/{version}`, `trace://{run_id}`, `eval://{experiment_id}`, `failure://{cluster_id}`, `lineage://{harness_id}`).
+- `swe_bench` hỗ trợ `--dataset-path` (`.json`/`.jsonl`), `--task-ids`, `--limit`, checkout `base_commit`, xuất `predictions.jsonl` và chạy verifier `test_patch` (cùng 4 task mặc định khi không truyền dataset).
 
 ---
 

@@ -1,8 +1,9 @@
 """Statistical Regression Gate for Held-in and Held-out validation."""
 
 from __future__ import annotations
-from dataclasses import dataclass
-from typing import List, Optional
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Sequence
+from harness_tune.core.statistics import paired_bootstrap_compare
 from harness_tune.core.trace import ExecutionTrace
 
 
@@ -78,6 +79,8 @@ class RegressionGate:
         max_safety_violation_delta: int = 0,
         max_cost_usd: Optional[float] = None,
         max_latency_ms: Optional[float] = None,
+        confidence_level: float = 0.95,
+        bootstrap_resamples: int = 2000,
     ):
         self.non_regression_margin = non_regression_margin
         self.w_pass = w_pass
@@ -87,6 +90,8 @@ class RegressionGate:
         self.max_safety_violation_delta = max_safety_violation_delta
         self.max_cost_usd = max_cost_usd
         self.max_latency_ms = max_latency_ms
+        self.confidence_level = confidence_level
+        self.bootstrap_resamples = bootstrap_resamples
 
     def _reject(
         self,
@@ -193,3 +198,50 @@ class RegressionGate:
             metrics_baseline_ho=baseline_ho,
             metrics_candidate_ho=candidate_ho,
         )
+
+    def _safe_bootstrap(
+        self,
+        baseline_traces: Sequence[ExecutionTrace],
+        candidate_traces: Sequence[ExecutionTrace],
+        *,
+        seed: int,
+    ) -> Optional[Dict[str, Any]]:
+        if not baseline_traces or not candidate_traces:
+            return None
+        base_ids = {t.task_id for t in baseline_traces}
+        cand_ids = {t.task_id for t in candidate_traces}
+        if not (base_ids & cand_ids):
+            return None
+        return paired_bootstrap_compare(
+            baseline_traces,
+            candidate_traces,
+            n_resamples=self.bootstrap_resamples,
+            confidence_level=self.confidence_level,
+            seed=seed,
+        ).to_dict()
+
+    def compare_traces(
+        self,
+        baseline_in_traces: List[ExecutionTrace],
+        candidate_in_traces: List[ExecutionTrace],
+        baseline_ho_traces: List[ExecutionTrace],
+        candidate_ho_traces: List[ExecutionTrace],
+        *,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Evaluate non-regression gate and paired bootstrap statistics across splits."""
+        base_in = EvaluationMetrics.from_traces(baseline_in_traces)
+        cand_in = EvaluationMetrics.from_traces(candidate_in_traces)
+        base_ho = EvaluationMetrics.from_traces(baseline_ho_traces)
+        cand_ho = EvaluationMetrics.from_traces(candidate_ho_traces)
+        gate_res = self.evaluate(base_in, cand_in, base_ho, cand_ho)
+        return {
+            "gate_result": asdict(gate_res),
+            "accepted": gate_res.accepted,
+            "reason": gate_res.reason,
+            "delta_held_in": gate_res.delta_held_in,
+            "delta_held_out": gate_res.delta_held_out,
+            "utility_score": gate_res.utility_score,
+            "bootstrap_held_in": self._safe_bootstrap(baseline_in_traces, candidate_in_traces, seed=seed),
+            "bootstrap_held_out": self._safe_bootstrap(baseline_ho_traces, candidate_ho_traces, seed=seed),
+        }

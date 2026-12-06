@@ -34,6 +34,7 @@ from harness_tune.benchmarks.terminal_bench2_docker import (
 )
 from harness_tune.benchmarks.swe_bench import SWEBenchAdapter
 from harness_tune.engine import HarnessEvolutionEngine
+from harness_tune.mcp.server import HarnessEvolutionMcpServer
 
 BENCHMARK_CHOICES = ["terminal_bench", "terminal_bench_2_full", terminal_bench41_native.NAME, "swe_bench"]
 
@@ -195,6 +196,14 @@ def build_parser() -> argparse.ArgumentParser:
     for review_command in (bench_parser, review_parser, proposal_parser):
         review_command.add_argument("--review-model", help="Override the configured agy model.")
 
+    mcp_parser = subparsers.add_parser("mcp-server", help="Run the Harness Evolution MCP stdio server.")
+    mcp_parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path("./.harness_mcp_state"),
+        help="Directory to store control-plane traces, failures, evals, and lineage state.",
+    )
+
     return parser
 
 
@@ -215,9 +224,12 @@ def _build_benchmark(args: argparse.Namespace):
             limit=args.limit,
             task_ids=task_ids,
         )
-    if args.dataset_path:
-        raise ValueError("--dataset-path is not supported by the built-in swe_bench stub.")
-    return SWEBenchAdapter(timeout_sec=args.timeout)
+    return SWEBenchAdapter(
+        dataset_path=args.dataset_path,
+        timeout_sec=args.timeout,
+        limit=args.limit,
+        task_ids=task_ids,
+    )
 
 
 def _load_precomputed_baseline(path_str: str) -> tuple[dict[str, list[ExecutionTrace]], str]:
@@ -233,6 +245,10 @@ def main() -> int:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.command == "mcp-server":
+        HarnessEvolutionMcpServer(args.state_dir).serve_stdio()
+        return 0
 
     if args.command in {"review", "propose-from-reviews"}:
         try:
