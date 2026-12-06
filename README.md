@@ -23,23 +23,34 @@ Hệ thống cho phép vận hành **Pi Coding Agent** (`pi`) trên thiết bị
 ├── harness_tune/                  # Core optimization package
 │   ├── core/
 │   │   ├── agy_client.py          # Wrapper gọi `agy` CLI (Gemini 3.8 Flash orchestrator)
-│   │   ├── manifest.py            # HarnessManifest & typed surfaces validation
-│   │   ├── trace.py               # Trace recording & step data structures
+│   │   ├── benchmark_review.py    # Benchmark review synthesis & output AGENTS.md guide
 │   │   ├── failure_miner.py       # Failure pattern clustering & symptoms
-│   │   ├── proposer.py            # Dedicated Proposer model integration
+│   │   ├── fault_localizer.py     # Differential fault localization & trace slicing
+│   │   ├── io_utils.py            # Shared atomic I/O, hashing, and task-ID validation
+│   │   ├── manifest.py            # HarnessManifest & typed surfaces validation
 │   │   ├── patcher.py             # Isolated declarative patcher
+│   │   ├── proposer.py            # Dedicated Proposer model integration
+│   │   ├── registry.py            # Version lineage & history store
 │   │   ├── regression_gate.py     # Statistical non-regression evaluation
-│   │   └── registry.py            # Version lineage & Pareto archive
+│   │   ├── review_proposals.py    # Review-to-proposal bundle synthesis & validation
+│   │   └── trace.py               # Trace recording & step data structures
 │   ├── agents/
 │   │   ├── base.py                # AbstractCodingAgent
-│   │   └── pi_agent.py            # Pi Coding Agent adapter (host & Docker container NDJSON)
+│   │   ├── pi_agent.py            # Pi Coding Agent adapter (host & Docker container NDJSON)
+│   │   ├── pi_daily.py            # Daily Pi profile snapshot & parity enforcement
+│   │   ├── pi_discovery.py        # Host Node/Pi bundle & provider compat discovery
+│   │   ├── pi_parser.py           # Incremental Pi NDJSON trace parser
+│   │   └── pi_simulator.py        # Offline Pi simulator for unit tests
 │   ├── benchmarks/
 │   │   ├── base.py                # AbstractBenchmark interface
+│   │   ├── native_model_relay.py  # Host-side credential relay for native trials
+│   │   ├── pi_daily.py            # Frozen fixture & sandboxed verifier for Daily Pi
+│   │   ├── swe_bench.py           # Lightweight 4-task synthetic SWE-bench local smoke stub
 │   │   ├── terminal_bench.py      # Terminal-Bench-2.0 light suite (6 seeded tasks)
 │   │   ├── terminal_bench2_docker.py # Official Terminal-Bench 2.0 Docker adapter (89 tasks)
-│   │   └── swe_bench.py           # SWE-bench / SWE-bench Lite adapter
+│   │   └── terminal_bench41_native.py # Native Linux/Bubblewrap Terminal-Bench 4.1 runner (66 tasks)
 │   ├── engine.py                  # End-to-end HarnessEvolutionEngine (multi-round + resume)
-│   └── cli.py                     # CLI entrypoint
+│   └── cli.py                     # CLI entrypoint (`benchmark`, `optimize`, `review`, `propose-from-reviews`)
 ├── templates/
 │   └── pi_agent_harness/          # Template harness tinh gọn chuẩn cho Pi Coding Agent
 └── tests/                         # Unit tests
@@ -124,6 +135,18 @@ python3 -m harness_tune.cli optimize \
   --timeout 180 \
   --output-dir ./optimized_arex2_v2
 ```
+
+### Đánh giá có review và tổng hợp proposal (`review` / `propose-from-reviews`)
+- `benchmark` ghi file hướng dẫn `AGENTS.md` (không ghi đè nếu đã có) vào `--output-dir` và hỗ trợ `--review` để tự động tạo `review.md` chỉ từ kết quả held-in.
+- Chạy lại review độc lập trên thư mục kết quả đã lưu:
+  ```bash
+  python3 -m harness_tune.cli review --output-dir ./tb2_full_baseline
+  ```
+- Tổng hợp `proposals.json` / `proposals.md` từ các `review.md` và chấm bằng `optimize --proposals`:
+  ```bash
+  python3 -m harness_tune.cli propose-from-reviews --manifest configs/harness.manifest.json --review ./tb2_full_baseline/review.md --output-dir ./proposals_out
+  python3 -m harness_tune.cli optimize --manifest configs/harness.manifest.json --proposals ./proposals_out/proposals.json --output-dir ./scored_out
+  ```
 
 ---
 
@@ -234,7 +257,7 @@ The runner needs x86_64 Linux, Bubblewrap with working user namespaces,
 `mmdebstrap`, `uv`, and a managed Pi installation. It builds a reusable Ubuntu
 24.04 root filesystem from OS packages and prepares locked Python dependencies
 outside the trial namespaces. Pi supports configured OpenAI-compatible providers
-and the built-in Google Gemini, OpenAI, and Anthropic API keys. For custom
+and the built-in Google Gemini, OpenAI, Anthropic, and OpenRouter API keys. For custom
 providers, declare image support in the selected model's `input` array when
 the model supports it. `HARNESS_NATIVE_MODEL_URL` and `HARNESS_NATIVE_MODEL_KEY`
 can supply the endpoint and credential. `HARNESS_NATIVE_MODEL_API` selects

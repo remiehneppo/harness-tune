@@ -11,3 +11,5 @@ description: Protocol for worker agent to submit execution traces and consume pr
 
 ## When to Refresh Harness
 - If the harness registry emits a promoted version matching this agent's model profile, reload the active `HarnessManifest`.
+
+> **Note:** `trace.submit` and registry event emission describe the planned Phase 2 MCP Server control plane in `docs/HARNESS_FRAMEWORK.md`. Local runs currently execute via `python3 -m harness_tune.cli`.
