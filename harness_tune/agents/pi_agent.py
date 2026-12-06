@@ -245,7 +245,9 @@ class PiCodingAgent(AbstractCodingAgent):
         stderr_chunks: List[str] = []
 
         def _read_stdout() -> None:
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                line_queue.put(None)
+                return
             try:
                 for line in proc.stdout:
                     line_queue.put(line)
@@ -253,7 +255,8 @@ class PiCodingAgent(AbstractCodingAgent):
                 line_queue.put(None)
 
         def _read_stderr() -> None:
-            assert proc.stderr is not None
+            if proc.stderr is None:
+                return
             for line in proc.stderr:
                 stderr_chunks.append(line)
 
@@ -568,7 +571,7 @@ class PiCodingAgent(AbstractCodingAgent):
                 steps, passed, total_tokens, verifier_output, error_summary = self._run_real_pi_json(
                     cmd=cmd, workspace=ws, env=env, options=options
                 )
-            except Exception as ex:
+            except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as ex:
                 steps, passed, total_tokens, verifier_output, error_summary = [], False, 0, None, str(ex)
         else:
             steps, passed, verifier_output, error_summary = simulate_pi_execution(

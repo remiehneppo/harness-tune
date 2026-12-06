@@ -196,16 +196,38 @@ class TestHarnessEvolutionMcpServer(unittest.TestCase):
             self.assertTrue(cmp_res["accepted"])
             self.assertEqual(cmp_res["bootstrap_held_out"]["n_paired"], 1)
 
-            # 5. promote baseline first so rollback has parent, then promote candidate, then rollback
+            # 5. promote baseline requires allow_initial_baseline, then promote candidate, then rollback
+            denied_promo = self._call(
+                server, 11, "tools/call",
+                {"name": "candidate.promote", "arguments": {"harness_id": "mcp_demo", "version": "1.0.0"}},
+            )
+            self.assertTrue(denied_promo["result"]["isError"])
+
             self._call_tool(
                 server,
-                11,
+                12,
                 "candidate.promote",
-                {"harness_id": "mcp_demo", "version": "1.0.0"},
+                {"harness_id": "mcp_demo", "version": "1.0.0", "allow_initial_baseline": True},
             )
+
+            # Mismatched candidate experiment identity is denied
+            bad_identity = self._call(
+                server, 13, "tools/call",
+                {
+                    "name": "candidate.promote",
+                    "arguments": {
+                        "harness_id": mat["harness_id"],
+                        "version": mat["version"],
+                        "baseline_experiment_id": "exp_base",
+                        "candidate_experiment_id": "exp_base",
+                    },
+                },
+            )
+            self.assertTrue(bad_identity["result"]["isError"])
+
             promo = self._call_tool(
                 server,
-                12,
+                14,
                 "candidate.promote",
                 {
                     "harness_id": mat["harness_id"],
@@ -217,29 +239,154 @@ class TestHarnessEvolutionMcpServer(unittest.TestCase):
             )
             self.assertTrue(promo["promoted"])
 
-            # Verify all 5 resources are readable and secrets are excluded
+            # Round-2 materialize from round-1 materialized candidate succeeds
+            mat2 = self._call_tool(
+                server,
+                15,
+                "candidate.materialize",
+                {
+                    "manifest_path": mat["manifest_path"],
+                    "candidate": {**cand_obj, "candidate_id": "round2_cand"},
+                },
+            )
+            self.assertIn("round2_cand", mat2["version"])
+
+            # Verify all 5 resources are readable and secrets (including symlinked secrets) are excluded
+            (h_dir / "prompts" / "leak.md").symlink_to(h_dir / "secrets" / "api.key")
+            mat_symlink = self._call_tool(
+                server,
+                16,
+                "candidate.materialize",
+                {
+                    "manifest_path": str(manifest_path),
+                    "candidate": {
+                        "candidate_id": "sym_cand",
+                        "target_model": "arex-2",
+                        "hypothesis": "test",
+                        "evidence_cluster": "FC_MISSING_DEP",
+                        "patches": [
+                            {
+                                "surface": "system_prompt",
+                                "target_file": "prompts/system.md",
+                                "operation": "append_content",
+                                "path": "",
+                                "value": "safe text",
+                            }
+                        ],
+                    },
+                },
+            )
+            # Inject symlink surface inside materialized candidate pointing to secrets/api.key
+            sym_manifest = json.loads(Path(mat_symlink["manifest_path"]).read_text(encoding="utf-8"))
+            sym_manifest["surfaces"]["skills"] = ["prompts/leak.md"]
+            Path(mat_symlink["manifest_path"]).write_text(json.dumps(sym_manifest), encoding="utf-8")
+            (Path(mat_symlink["base_dir"]) / "prompts" / "leak.md").unlink(missing_ok=True)
+            (Path(mat_symlink["base_dir"]) / "prompts" / "leak.md").symlink_to(
+                Path(mat_symlink["base_dir"]) / "secrets" / "api.key"
+            )
+            sym_read = self._call(server, 17, "resources/read", {"uri": mat_symlink["resource_uri"]})
+            self.assertNotIn("TOP_SECRET_VALUE", sym_read["result"]["contents"][0]["text"])
+
             for uri in (
                 mat["resource_uri"],
                 "trace://submitted_run_1",
                 "eval://exp_cand",
                 "failure://FC_MISSING_DEP",
-                f"lineage://{mat['harness_id']}",
+                "lineage://mcp_demo",
             ):
-                read_resp = self._call(server, 13, "resources/read", {"uri": uri})
+                read_resp = self._call(server, 18, "resources/read", {"uri": uri})
                 text = read_resp["result"]["contents"][0]["text"]
                 self.assertNotIn("TOP_SECRET_VALUE", text)
 
+            # Canary lifecycle via MCP: start -> route -> advance (5%) -> advance (100%), and SLO rollback
+            canary_start = self._call_tool(
+                server,
+                19,
+                "candidate.promote",
+                {
+                    "harness_id": mat2["harness_id"],
+                    "version": mat2["version"],
+                    "lineage_id": "mcp_demo",
+                    "baseline_experiment_id": "exp_base",
+                    "candidate_experiment_id": "exp_cand",
+                    # Note: mat2 uses exp_cand? Let's run benchmark on mat2 or test canary with mat
+                } if False else {
+                    "harness_id": mat["harness_id"],
+                    "version": mat["version"],
+                    "lineage_id": "mcp_demo",
+                    "baseline_experiment_id": "exp_base",
+                    "candidate_experiment_id": "exp_cand",
+                    "canary": True,
+                    "stable_version": "1.0.0",
+                    "slo": {"min_pass_rate": 0.9},
+                },
+            )
+            self.assertEqual(canary_start["canary"]["traffic_pct"], 1)
+            routed = self._call_tool(
+                server, 20, "candidate.promote",
+                {"harness_id": "mcp_demo", "version": mat["version"], "canary_action": "route", "request_key": "r1"},
+            )
+            self.assertEqual(routed["action"], "routed")
+            adv1 = self._call_tool(
+                server, 21, "candidate.promote",
+                {"harness_id": "mcp_demo", "version": mat["version"], "canary_action": "advance", "experiment_id": "exp_cand"},
+            )
+            self.assertEqual(adv1["traffic_pct"], 5)
+            # Breach SLO -> auto_rollback marks canary rolled_back and removes from pareto_front
+            breach = self._call_tool(
+                server, 22, "candidate.promote",
+                {"harness_id": "mcp_demo", "version": mat["version"], "canary_action": "advance", "experiment_id": "exp_base"},
+            )
+            self.assertEqual(breach["action"], "auto_rollback")
+            lineage_doc = json.loads(
+                self._call(server, 23, "resources/read", {"uri": "lineage://mcp_demo"})["result"]["contents"][0]["text"]
+            )
+            self.assertNotIn(mat["version"], {n["version"] for n in lineage_doc["pareto_front"]})
+            # Unrelated harness lineage is isolated
+            other_lineage = json.loads(
+                self._call(server, 24, "resources/read", {"uri": "lineage://other_harness"})["result"]["contents"][0]["text"]
+            )
+            self.assertEqual(other_lineage["history"], [])
+
+            # Re-promote mat so explicit candidate.rollback works
+            self._call_tool(
+                server, 25, "candidate.promote",
+                {
+                    "harness_id": mat["harness_id"],
+                    "version": mat["version"],
+                    "lineage_id": "mcp_demo",
+                    "baseline_experiment_id": "exp_base",
+                    "candidate_experiment_id": "exp_cand",
+                    "parent_version": "1.0.0",
+                },
+            )
             rb = self._call_tool(
                 server,
-                14,
+                26,
                 "candidate.rollback",
-                {"harness_id": mat["harness_id"]},
+                {"harness_id": "mcp_demo"},
             )
             self.assertEqual(rb["restored_version"], "1.0.0")
             self.assertEqual(rb["rolled_back_version"], mat["version"])
 
+            # output_dir outside state_dir is denied & malformed TypeError args don't crash serve_stdio
+            outside_err = self._call(
+                server, 27, "tools/call",
+                {
+                    "name": "candidate.materialize",
+                    "arguments": {"manifest_path": str(manifest_path), "candidate": cand_obj, "output_dir": str(root / "outside")},
+                },
+            )
+            self.assertTrue(outside_err["result"]["isError"])
+
+            type_err = self._call(
+                server, 28, "tools/call",
+                {"name": "candidate.materialize", "arguments": {"manifest_path": str(manifest_path), "candidate": {"candidate_id": "x", "patches": [{"bad": 1}]}}},
+            )
+            self.assertTrue(type_err["result"]["isError"])
+
             # Path traversal / invalid URI rejection
-            bad_read = self._call(server, 15, "resources/read", {"uri": "trace://../secret"})
+            bad_read = self._call(server, 29, "resources/read", {"uri": "trace://../secret"})
             self.assertIn("error", bad_read)
 
             # Stdio transport round-trip

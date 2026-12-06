@@ -32,7 +32,7 @@ class ControlPlaneStore:
         self.evals_dir = self.state_dir / "evals"
         self.candidates_dir = self.state_dir / "candidates"
         self.work_dir = self.state_dir / "work"
-        self.index_file = self.state_dir / "harness_index.json"
+        self.index_file = self.state_dir / "index.json"
 
         for directory in (
             self.state_dir,
@@ -60,44 +60,40 @@ class ControlPlaneStore:
     def _list_ids(directory: Path) -> List[str]:
         return sorted(p.stem for p in directory.glob("*.json") if p.is_file())
 
-    def save_traces(self, run_id: str, payload: Dict[str, Any]) -> Path:
-        path = self._safe_json_file(self.traces_dir, run_id)
+    def _save_doc(self, directory: Path, item_id: str, payload: Dict[str, Any]) -> Path:
+        path = self._safe_json_file(directory, item_id)
         atomic_write_json(path, payload)
         return path
 
-    def load_traces(self, run_id: str) -> Dict[str, Any]:
-        path = self._safe_json_file(self.traces_dir, run_id)
+    def _load_doc(self, directory: Path, item_id: str, label: str) -> Dict[str, Any]:
+        path = self._safe_json_file(directory, item_id)
         if not path.is_file():
-            raise FileNotFoundError(f"Trace run not found: {run_id}")
+            raise FileNotFoundError(f"{label} not found: {item_id}")
         return json.loads(path.read_text(encoding="utf-8"))
+
+    def save_traces(self, run_id: str, payload: Dict[str, Any]) -> Path:
+        return self._save_doc(self.traces_dir, run_id, payload)
+
+    def load_traces(self, run_id: str) -> Dict[str, Any]:
+        return self._load_doc(self.traces_dir, run_id, "Trace run")
 
     def list_run_ids(self) -> List[str]:
         return self._list_ids(self.traces_dir)
 
     def save_failure_cluster(self, cluster_id: str, payload: Dict[str, Any]) -> Path:
-        path = self._safe_json_file(self.failures_dir, cluster_id)
-        atomic_write_json(path, payload)
-        return path
+        return self._save_doc(self.failures_dir, cluster_id, payload)
 
     def load_failure_cluster(self, cluster_id: str) -> Dict[str, Any]:
-        path = self._safe_json_file(self.failures_dir, cluster_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"Failure cluster not found: {cluster_id}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return self._load_doc(self.failures_dir, cluster_id, "Failure cluster")
 
     def list_cluster_ids(self) -> List[str]:
         return self._list_ids(self.failures_dir)
 
     def save_eval(self, experiment_id: str, payload: Dict[str, Any]) -> Path:
-        path = self._safe_json_file(self.evals_dir, experiment_id)
-        atomic_write_json(path, payload)
-        return path
+        return self._save_doc(self.evals_dir, experiment_id, payload)
 
     def load_eval(self, experiment_id: str) -> Dict[str, Any]:
-        path = self._safe_json_file(self.evals_dir, experiment_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"Evaluation experiment not found: {experiment_id}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return self._load_doc(self.evals_dir, experiment_id, "Evaluation experiment")
 
     def list_experiment_ids(self) -> List[str]:
         return self._list_ids(self.evals_dir)
@@ -137,6 +133,11 @@ class ControlPlaneStore:
 
     def list_harness_ids(self) -> List[str]:
         ids = set(self._load_harness_index().keys())
+        for node in self.registry.history:
+            if node.lineage_id:
+                ids.add(node.lineage_id)
+            if node.harness_id:
+                ids.add(node.harness_id)
         if self.rollout.state is not None:
             ids.add(self.rollout.state.harness_id)
         return sorted(ids)

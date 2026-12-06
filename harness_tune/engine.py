@@ -39,6 +39,17 @@ class _CycleState:
     best_gate: Optional[GateResult] = None
 
 
+@dataclass(frozen=True)
+class _RoundContext:
+    round_idx: int
+    split: BenchmarkSplit
+    held_in_by_id: Dict[str, BenchmarkTask]
+    candidates_dir: Path
+    scratch_dir: Path
+    fast_screen_failed_only: bool
+    approved_candidates: Optional[List[HarnessCandidate]]
+
+
 class HarnessEvolutionEngine:
     """End-to-end engine optimizing a coding agent's harness for a specific model."""
 
@@ -324,20 +335,14 @@ class HarnessEvolutionEngine:
 
     def _evaluate_candidate(
         self,
-        round_idx: int,
         cand: HarnessCandidate,
         state: _CycleState,
-        split: BenchmarkSplit,
-        held_in_by_id: Dict[str, BenchmarkTask],
-        candidates_dir: Path,
-        scratch_dir: Path,
-        fast_screen_failed_only: bool,
-        approved_candidates: Optional[List[HarnessCandidate]],
+        ctx: _RoundContext,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Tuple[HarnessCandidate, HarnessManifest, GateResult, List[ExecutionTrace], LineageNode]]]:
         def _reject(reason: str) -> Tuple[Dict[str, Any], Dict[str, Any], None]:
             logger.info("      Gate Decision: REJECTED (%s)", reason)
             entry = {
-                "round": round_idx,
+                "round": ctx.round_idx,
                 "candidate_id": cand.candidate_id,
                 "hypothesis": cand.hypothesis,
                 "patches": [asdict(patch) for patch in cand.patches],
@@ -347,13 +352,13 @@ class HarnessEvolutionEngine:
             return entry, dict(entry), None
 
         try:
-            cand_manifest = self._materialize_candidate(cand, state.current_manifest, candidates_dir)
+            cand_manifest = self._materialize_candidate(cand, state.current_manifest, ctx.candidates_dir)
         except CandidateEvaluationError as exc:
             return _reject(str(exc))
-        except Exception as ex:
+        except (OSError, ValueError, PermissionError, KeyError, TypeError, yaml.YAMLError) as ex:
             logger.warning("      ❌ Failed to materialize patch: %s", ex)
             entry = {
-                "round": round_idx,
+                "round": ctx.round_idx,
                 "candidate_id": cand.candidate_id,
                 "hypothesis": cand.hypothesis,
                 "patches": [asdict(p) for p in cand.patches],
@@ -362,15 +367,15 @@ class HarnessEvolutionEngine:
             }
             return entry, dict(entry), None
 
-        cand_runs_dir = scratch_dir / f"round_{round_idx}_cand_{cand.candidate_id}"
+        cand_runs_dir = ctx.scratch_dir / f"round_{ctx.round_idx}_cand_{cand.candidate_id}"
         try:
-            if fast_screen_failed_only:
+            if ctx.fast_screen_failed_only:
                 fast_reject = self._fast_screen_candidate(
-                    cand, cand_manifest, state, split, held_in_by_id, cand_runs_dir
+                    cand, cand_manifest, state, ctx.split, ctx.held_in_by_id, cand_runs_dir
                 )
                 if fast_reject is not None:
                     base_hist = {
-                        "round": round_idx,
+                        "round": ctx.round_idx,
                         "candidate_id": cand.candidate_id,
                         "hypothesis": cand.hypothesis,
                         "patches": [asdict(p) for p in cand.patches],
@@ -388,13 +393,13 @@ class HarnessEvolutionEngine:
 
             cand_traces_in = self._run_benchmark_eval(
                 harness=cand_manifest,
-                tasks=split.held_in,
+                tasks=ctx.split.held_in,
                 work_base_dir=cand_runs_dir / "held_in",
                 checkpoint_file=cand_runs_dir / "held_in" / "checkpoint.jsonl",
             )
             cand_traces_ho = self._run_benchmark_eval(
                 harness=cand_manifest,
-                tasks=split.held_out,
+                tasks=ctx.split.held_out,
                 work_base_dir=cand_runs_dir / "held_out",
                 checkpoint_file=cand_runs_dir / "held_out" / "checkpoint.jsonl",
             )
@@ -402,13 +407,26 @@ class HarnessEvolutionEngine:
             return _reject(str(exc))
 
         try:
-            self._validate_traces(cand_manifest, split.held_in, cand_traces_in)
-            self._validate_traces(cand_manifest, split.held_out, cand_traces_ho)
+            self._validate_traces(cand_manifest, ctx.split.held_in, cand_traces_in)
+            self._validate_traces(cand_manifest, ctx.split.held_out, cand_traces_ho)
         except ValueError as exc:
-            if approved_candidates is None:
+            if ctx.approved_candidates is None:
                 raise
             return _reject(str(exc))
 
+        return self._score_and_record_candidate(
+            cand, cand_manifest, state, ctx, cand_traces_in, cand_traces_ho
+        )
+
+    def _score_and_record_candidate(
+        self,
+        cand: HarnessCandidate,
+        cand_manifest: HarnessManifest,
+        state: _CycleState,
+        ctx: _RoundContext,
+        cand_traces_in: List[ExecutionTrace],
+        cand_traces_ho: List[ExecutionTrace],
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[Tuple[HarnessCandidate, HarnessManifest, GateResult, List[ExecutionTrace], LineageNode]]]:
         metrics_cand_in = EvaluationMetrics.from_traces(cand_traces_in)
         metrics_cand_ho = EvaluationMetrics.from_traces(cand_traces_ho)
         gate_res = self.gate.evaluate(
@@ -429,13 +447,12 @@ class HarnessEvolutionEngine:
             utility=gate_res.utility_score,
             hypothesis=cand.hypothesis,
             promoted=False,
-            avg_latency_ms=metrics_cand_ho.avg_latency_ms,
-            total_cost_usd=metrics_cand_ho.total_cost_usd,
-            avg_tool_calls=metrics_cand_ho.avg_tool_calls,
+            metrics=metrics_cand_ho,
             safety_violations=metrics_cand_in.safety_violations + metrics_cand_ho.safety_violations,
+            lineage_id=state.current_manifest.harness_id,
         )
         history_entry = {
-            "round": round_idx,
+            "round": ctx.round_idx,
             "candidate_id": cand.candidate_id,
             "hypothesis": cand.hypothesis,
             "patches": [asdict(p) for p in cand.patches],
@@ -450,7 +467,7 @@ class HarnessEvolutionEngine:
             "metrics_in": self._serialize_metrics(metrics_cand_in),
             "metrics_ho": self._serialize_metrics(metrics_cand_ho),
             "evaluation_identity": self.benchmark.evaluation_identity(
-                self.agent, cand_manifest, split.held_in + split.held_out
+                self.agent, cand_manifest, ctx.split.held_in + ctx.split.held_out
             ),
             "traces_in": self._serialize_traces(cand_traces_in),
             "traces_ho": self._serialize_traces(cand_traces_ho),
@@ -476,7 +493,8 @@ class HarnessEvolutionEngine:
 
         if promoted_dir.exists():
             shutil.rmtree(promoted_dir)
-        assert best_manifest.base_dir is not None
+        if best_manifest.base_dir is None:
+            raise ValueError(f"Promoted manifest {best_manifest.harness_id} has no base_dir.")
         shutil.copytree(best_manifest.base_dir, promoted_dir)
 
         state.current_manifest = HarnessManifest.load(promoted_dir / best_manifest.manifest_rel_path)
@@ -634,6 +652,15 @@ class HarnessEvolutionEngine:
             round_results: List[Dict[str, Any]] = []
             seen_ids: set[str] = set()
 
+            ctx = _RoundContext(
+                round_idx=round_idx,
+                split=split,
+                held_in_by_id=held_in_by_id,
+                candidates_dir=candidates_dir,
+                scratch_dir=scratch_dir,
+                fast_screen_failed_only=fast_screen_failed_only,
+                approved_candidates=approved_candidates,
+            )
             for cand in candidates:
                 if not cand.candidate_id or any(
                     not (char.isascii() and (char.isalnum() or char in "_-.")) for char in cand.candidate_id
@@ -645,10 +672,7 @@ class HarnessEvolutionEngine:
                     continue
                 seen_ids.add(cand.candidate_id)
                 logger.info("\n   -> Candidate [%s]: %s", cand.candidate_id, cand.hypothesis)
-                res_entry, hist_entry, accepted_item = self._evaluate_candidate(
-                    round_idx, cand, state, split, held_in_by_id, candidates_dir,
-                    scratch_dir, fast_screen_failed_only, approved_candidates,
-                )
+                res_entry, hist_entry, accepted_item = self._evaluate_candidate(cand, state, ctx)
                 if res_entry is not None:
                     round_results.append(res_entry)
                 if hist_entry is not None:

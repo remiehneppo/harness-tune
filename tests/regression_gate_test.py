@@ -65,6 +65,19 @@ class TestRegressionGate(unittest.TestCase):
         # delta_pass_overall = 0.10 -> 10.0; delta_tools_overall = 10.0 -> -5.0; utility = 5.0
         self.assertAlmostEqual(res_tools.utility_score, 5.0)
 
+        # Positive non_regression_margin rejects insufficient held-out improvement while preserving delta_ho >= 0
+        res_margin = RegressionGate(non_regression_margin=0.20).evaluate(
+            base_in, cand_in_clean, base_ho, cand_ho_ok
+        )
+        self.assertFalse(res_margin.accepted)
+        self.assertIn("margin", res_margin.reason)
+
+        # Cost cap is enforced on held_in as well as held_out
+        expensive_in = EvaluationMetrics(pass_rate=0.70, total_runs=10, passed_runs=7, avg_tokens=1000, avg_latency_ms=500, total_cost_usd=2.0)
+        res_cost = RegressionGate(max_cost_usd=1.0).evaluate(base_in, expensive_in, base_ho, cand_ho_ok)
+        self.assertFalse(res_cost.accepted)
+        self.assertIn("Cost budget exceeded", res_cost.reason)
+
 
 if __name__ == "__main__":
     unittest.main()

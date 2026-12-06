@@ -1,0 +1,4 @@
+# Memory Policy
+compaction_trigger: "phase_boundary"
+scratchpad_format: "xml_structured"
+max_context_budget_tokens: 12000

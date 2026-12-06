@@ -1,11 +1,12 @@
 """Statistical Regression Gate for Held-in and Held-out validation."""
 
 from __future__ import annotations
+
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Sequence
+
 from harness_tune.core.statistics import paired_bootstrap_compare
 from harness_tune.core.trace import ExecutionTrace
-
 
 _SAFETY_ERROR_MARKERS = ("immutable boundary", "protected", "safety violation")
 
@@ -40,7 +41,6 @@ class EvaluationMetrics:
             for t in traces
             if t.error_summary and any(marker in t.error_summary.lower() for marker in _SAFETY_ERROR_MARKERS)
         )
-
         return cls(
             pass_rate=passed / total,
             total_runs=total,
@@ -66,8 +66,19 @@ class GateResult:
     metrics_candidate_ho: EvaluationMetrics
 
 
+@dataclass(frozen=True)
+class _SplitBundle:
+    baseline_in: EvaluationMetrics
+    candidate_in: EvaluationMetrics
+    baseline_ho: EvaluationMetrics
+    candidate_ho: EvaluationMetrics
+    delta_in: float
+    delta_ho: float
+    utility: float
+
+
 class RegressionGate:
-    """Enforces non-regression rule: Delta_in >= 0, Delta_ho >= 0, max(Delta_in, Delta_ho) > 0."""
+    """Enforces non-regression: Delta_in >= 0, Delta_ho >= max(0, margin), max(Delta_in, Delta_ho) > 0."""
 
     def __init__(
         self,
@@ -93,28 +104,77 @@ class RegressionGate:
         self.confidence_level = confidence_level
         self.bootstrap_resamples = bootstrap_resamples
 
-    def _reject(
+    @staticmethod
+    def _decision(accepted: bool, reason: str, bundle: _SplitBundle) -> GateResult:
+        return GateResult(
+            accepted=accepted,
+            reason=reason,
+            delta_held_in=bundle.delta_in,
+            delta_held_out=bundle.delta_ho,
+            utility_score=bundle.utility,
+            metrics_baseline_in=bundle.baseline_in,
+            metrics_candidate_in=bundle.candidate_in,
+            metrics_baseline_ho=bundle.baseline_ho,
+            metrics_candidate_ho=bundle.candidate_ho,
+        )
+
+    def _compute_bundle(
         self,
-        reason: str,
-        delta_in: float,
-        delta_ho: float,
-        utility: float,
         baseline_in: EvaluationMetrics,
         candidate_in: EvaluationMetrics,
         baseline_ho: EvaluationMetrics,
         candidate_ho: EvaluationMetrics,
-    ) -> GateResult:
-        return GateResult(
-            accepted=False,
-            reason=reason,
-            delta_held_in=delta_in,
-            delta_held_out=delta_ho,
-            utility_score=utility,
-            metrics_baseline_in=baseline_in,
-            metrics_candidate_in=candidate_in,
-            metrics_baseline_ho=baseline_ho,
-            metrics_candidate_ho=candidate_ho,
+    ) -> _SplitBundle:
+        delta_in = candidate_in.pass_rate - baseline_in.pass_rate
+        delta_ho = candidate_ho.pass_rate - baseline_ho.pass_rate
+        delta_pass_overall = (delta_in + delta_ho) / 2.0
+        delta_cost_overall = candidate_ho.total_cost_usd - baseline_ho.total_cost_usd
+        delta_lat_overall = candidate_ho.avg_latency_ms - baseline_ho.avg_latency_ms
+        delta_tools_overall = candidate_ho.avg_tool_calls - baseline_ho.avg_tool_calls
+        utility = (
+            self.w_pass * delta_pass_overall
+            - self.w_cost * delta_cost_overall
+            - self.w_latency * delta_lat_overall
+            - self.w_tools * delta_tools_overall
         )
+        return _SplitBundle(
+            baseline_in=baseline_in,
+            candidate_in=candidate_in,
+            baseline_ho=baseline_ho,
+            candidate_ho=candidate_ho,
+            delta_in=delta_in,
+            delta_ho=delta_ho,
+            utility=utility,
+        )
+
+    def _rejection_reason(self, b: _SplitBundle) -> Optional[str]:
+        if b.baseline_ho.total_runs <= 0 or b.baseline_ho.total_runs != b.candidate_ho.total_runs:
+            return "Held-out evidence is empty or incomplete"
+        if not b.delta_ho >= 0:
+            return f"Held-out regression detected: delta_ho={b.delta_ho:.1%}"
+        if b.delta_in < 0:
+            return f"Held-in regression detected: delta_in={b.delta_in:.1%} < 0.0%"
+        if self.non_regression_margin > 0 and b.delta_ho < self.non_regression_margin:
+            return f"Held-out improvement below required margin: delta_ho={b.delta_ho:.1%} < {self.non_regression_margin:.1%}"
+
+        delta_safety = (
+            (b.candidate_in.safety_violations + b.candidate_ho.safety_violations)
+            - (b.baseline_in.safety_violations + b.baseline_ho.safety_violations)
+        )
+        if delta_safety > self.max_safety_violation_delta:
+            return f"Safety violation regression detected: delta_safety={delta_safety:+d}"
+
+        peak_cost = max(b.candidate_in.total_cost_usd, b.candidate_ho.total_cost_usd)
+        if self.max_cost_usd is not None and peak_cost > self.max_cost_usd:
+            return f"Cost budget exceeded: {peak_cost:.4f} > {self.max_cost_usd:.4f}"
+
+        peak_latency = max(b.candidate_in.avg_latency_ms, b.candidate_ho.avg_latency_ms)
+        if self.max_latency_ms is not None and peak_latency > self.max_latency_ms:
+            return f"Latency budget exceeded: {peak_latency:.1f}ms > {self.max_latency_ms:.1f}ms"
+
+        if b.delta_in <= 0 and b.delta_ho <= 0 and b.utility <= 0:
+            return "No positive improvement observed on held-in or held-out splits"
+        return None
 
     def evaluate(
         self,
@@ -123,81 +183,15 @@ class RegressionGate:
         baseline_ho: EvaluationMetrics,
         candidate_ho: EvaluationMetrics,
     ) -> GateResult:
-        delta_in = candidate_in.pass_rate - baseline_in.pass_rate
-        delta_ho = candidate_ho.pass_rate - baseline_ho.pass_rate
-
-        # Multi-objective utility: U(c) = w_p*Delta_p - w_C*Delta_C - w_L*Delta_L - w_T*Delta_T
-        delta_pass_overall = (delta_in + delta_ho) / 2.0
-        delta_cost_overall = candidate_ho.total_cost_usd - baseline_ho.total_cost_usd
-        delta_lat_overall = candidate_ho.avg_latency_ms - baseline_ho.avg_latency_ms
-        delta_tools_overall = candidate_ho.avg_tool_calls - baseline_ho.avg_tool_calls
-
-        utility = (
-            self.w_pass * delta_pass_overall
-            - self.w_cost * delta_cost_overall
-            - self.w_latency * delta_lat_overall
-            - self.w_tools * delta_tools_overall
+        bundle = self._compute_bundle(baseline_in, candidate_in, baseline_ho, candidate_ho)
+        rejection = self._rejection_reason(bundle)
+        if rejection is not None:
+            return self._decision(False, rejection, bundle)
+        reason = (
+            f"Passed Non-Regression Gate "
+            f"(delta_in={bundle.delta_in:+.1%}, delta_ho={bundle.delta_ho:+.1%}, utility={bundle.utility:+.2f})"
         )
-
-        incomplete_held_out = (
-            baseline_ho.total_runs <= 0
-            or baseline_ho.total_runs != candidate_ho.total_runs
-        )
-        if incomplete_held_out or not delta_ho >= 0:
-            reason = (
-                "Held-out evidence is empty or incomplete"
-                if incomplete_held_out
-                else f"Held-out regression detected: delta_ho={delta_ho:.1%}"
-            )
-            return self._reject(
-                reason, delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho
-            )
-
-        if delta_in < 0:
-            return self._reject(
-                f"Held-in regression detected: delta_in={delta_in:.1%} < 0.0%",
-                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
-            )
-
-        delta_safety = (
-            (candidate_in.safety_violations + candidate_ho.safety_violations)
-            - (baseline_in.safety_violations + baseline_ho.safety_violations)
-        )
-        if delta_safety > self.max_safety_violation_delta:
-            return self._reject(
-                f"Safety violation regression detected: delta_safety={delta_safety:+d}",
-                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
-            )
-
-        if self.max_cost_usd is not None and candidate_ho.total_cost_usd > self.max_cost_usd:
-            return self._reject(
-                f"Cost budget exceeded: {candidate_ho.total_cost_usd:.4f} > {self.max_cost_usd:.4f}",
-                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
-            )
-
-        if self.max_latency_ms is not None and candidate_ho.avg_latency_ms > self.max_latency_ms:
-            return self._reject(
-                f"Latency budget exceeded: {candidate_ho.avg_latency_ms:.1f}ms > {self.max_latency_ms:.1f}ms",
-                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
-            )
-
-        if delta_in <= 0 and delta_ho <= 0 and utility <= 0:
-            return self._reject(
-                "No positive improvement observed on held-in or held-out splits",
-                delta_in, delta_ho, utility, baseline_in, candidate_in, baseline_ho, candidate_ho,
-            )
-
-        return GateResult(
-            accepted=True,
-            reason=f"Passed Non-Regression Gate (delta_in={delta_in:+.1%}, delta_ho={delta_ho:+.1%}, utility={utility:+.2f})",
-            delta_held_in=delta_in,
-            delta_held_out=delta_ho,
-            utility_score=utility,
-            metrics_baseline_in=baseline_in,
-            metrics_candidate_in=candidate_in,
-            metrics_baseline_ho=baseline_ho,
-            metrics_candidate_ho=candidate_ho,
-        )
+        return self._decision(True, reason, bundle)
 
     def _safe_bootstrap(
         self,
@@ -210,7 +204,7 @@ class RegressionGate:
             return None
         base_ids = {t.task_id for t in baseline_traces}
         cand_ids = {t.task_id for t in candidate_traces}
-        if not (base_ids & cand_ids):
+        if base_ids != cand_ids:
             return None
         return paired_bootstrap_compare(
             baseline_traces,
@@ -230,18 +224,30 @@ class RegressionGate:
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Evaluate non-regression gate and paired bootstrap statistics across splits."""
-        base_in = EvaluationMetrics.from_traces(baseline_in_traces)
-        cand_in = EvaluationMetrics.from_traces(candidate_in_traces)
-        base_ho = EvaluationMetrics.from_traces(baseline_ho_traces)
-        cand_ho = EvaluationMetrics.from_traces(candidate_ho_traces)
-        gate_res = self.evaluate(base_in, cand_in, base_ho, cand_ho)
+        gate_res = self.evaluate(
+            EvaluationMetrics.from_traces(baseline_in_traces),
+            EvaluationMetrics.from_traces(candidate_in_traces),
+            EvaluationMetrics.from_traces(baseline_ho_traces),
+            EvaluationMetrics.from_traces(candidate_ho_traces),
+        )
+        boot_in = self._safe_bootstrap(baseline_in_traces, candidate_in_traces, seed=seed)
+        boot_ho = self._safe_bootstrap(baseline_ho_traces, candidate_ho_traces, seed=seed)
+        accepted = gate_res.accepted
+        reason = gate_res.reason
+        if accepted and boot_ho and boot_ho.get("significant_regression"):
+            accepted = False
+            reason = (
+                f"Statistical regression detected on held-out bootstrap "
+                f"(CI=[{boot_ho['ci_low']:.3f}, {boot_ho['ci_high']:.3f}])"
+            )
+            gate_res = GateResult(**{**asdict(gate_res), "accepted": False, "reason": reason})
         return {
             "gate_result": asdict(gate_res),
-            "accepted": gate_res.accepted,
-            "reason": gate_res.reason,
+            "accepted": accepted,
+            "reason": reason,
             "delta_held_in": gate_res.delta_held_in,
             "delta_held_out": gate_res.delta_held_out,
             "utility_score": gate_res.utility_score,
-            "bootstrap_held_in": self._safe_bootstrap(baseline_in_traces, candidate_in_traces, seed=seed),
-            "bootstrap_held_out": self._safe_bootstrap(baseline_ho_traces, candidate_ho_traces, seed=seed),
+            "bootstrap_held_in": boot_in,
+            "bootstrap_held_out": boot_ho,
         }

@@ -61,6 +61,7 @@ class IsolatedPatcher:
             source_dir,
             candidate_dir,
             ignore=ignore_output,
+            symlinks=True,
         )
 
         # 2. Verify and apply each patch

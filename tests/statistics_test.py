@@ -44,6 +44,12 @@ class TestStatisticsAndBootstrap(unittest.TestCase):
                 [ExecutionTrace("a", "h", "m", True)],
                 [ExecutionTrace("b", "h", "m", True)],
             )
+        with self.assertRaises(ValueError):
+            paired_bootstrap_compare(
+                [ExecutionTrace("a", "h", "m", True), ExecutionTrace("b", "h", "m", True)],
+                [ExecutionTrace("a", "h", "m", True)],
+                strict_pairing=True,
+            )
 
     def test_regression_gate_compare_traces_includes_bootstrap(self):
         gate = RegressionGate(bootstrap_resamples=300)

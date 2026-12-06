@@ -6,11 +6,13 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from harness_tune.core.io_utils import atomic_write_json
 from harness_tune.core.registry import HarnessRegistry
 from harness_tune.core.regression_gate import EvaluationMetrics
+
+RolloutStatus = Literal["idle", "canary", "promoted", "rolled_back"]
 
 
 @dataclass(frozen=True)
@@ -33,8 +35,8 @@ class CanaryState:
     canary_version: Optional[str]
     stage_index: int
     traffic_pct: int
-    status: str  # "idle" | "canary" | "promoted" | "rolled_back"
-    slo: Dict[str, Any] = field(default_factory=dict)
+    status: RolloutStatus
+    slo: RolloutSLO
     history: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -56,7 +58,10 @@ class CanaryRolloutController:
             raw = json.loads(self.state_file.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise TypeError("rollout state must be a JSON object")
-            return CanaryState(**raw)
+            slo_raw = raw.get("slo")
+            if not isinstance(slo_raw, dict):
+                raise TypeError("rollout slo must be a JSON object")
+            return CanaryState(**{**raw, "slo": RolloutSLO(**slo_raw)})
         except (OSError, json.JSONDecodeError, TypeError, KeyError) as exc:
             raise ValueError(f"Corrupt rollout state {self.state_file}: {exc}") from exc
 
@@ -94,7 +99,7 @@ class CanaryRolloutController:
             stage_index=0,
             traffic_pct=self.STAGES[0],
             status="canary",
-            slo=asdict(slo),
+            slo=slo,
             history=history,
         )
         self._save_state()
@@ -113,7 +118,7 @@ class CanaryRolloutController:
         """Return any SLO violations observed in ``metrics``."""
         if self.state is None:
             raise ValueError("No rollout state initialized.")
-        slo = RolloutSLO(**self.state.slo)
+        slo = self.state.slo
         violations: List[str] = []
         if metrics.pass_rate < slo.min_pass_rate:
             violations.append(
@@ -133,6 +138,92 @@ class CanaryRolloutController:
             )
         return violations
 
+    def _handle_slo_breach(
+        self,
+        canary_version: str,
+        violations: List[str],
+        registry: Optional[HarnessRegistry],
+    ) -> Dict[str, Any]:
+        assert_state = self.state
+        if assert_state is None:
+            raise ValueError("No rollout state initialized.")
+        assert_state.status = "rolled_back"
+        assert_state.traffic_pct = 0
+        assert_state.canary_version = None
+        assert_state.history.append(
+            {
+                "event": "auto_rollback",
+                "branch": assert_state.branch,
+                "canary_version": canary_version,
+                "restored_version": assert_state.stable_version,
+                "violations": violations,
+            }
+        )
+        if registry is not None:
+            active = registry.get_latest_promoted(
+                branch=assert_state.branch, harness_id=assert_state.harness_id
+            )
+            if active is not None and active.version == canary_version:
+                registry.rollback(
+                    target_version=assert_state.stable_version,
+                    branch=assert_state.branch,
+                    harness_id=assert_state.harness_id,
+                )
+            else:
+                registry.mark_rolled_back(
+                    canary_version,
+                    branch=assert_state.branch,
+                    harness_id=assert_state.harness_id,
+                )
+        self._save_state()
+        return {
+            "action": "auto_rollback",
+            "violations": violations,
+            "active_version": assert_state.stable_version,
+            "traffic_pct": 0,
+        }
+
+    def _advance_stage(
+        self, canary_version: str, registry: Optional[HarnessRegistry]
+    ) -> Dict[str, Any]:
+        state = self.state
+        if state is None:
+            raise ValueError("No rollout state initialized.")
+        next_idx = min(state.stage_index + 1, len(self.STAGES) - 1)
+        state.stage_index = next_idx
+        next_pct = self.STAGES[next_idx]
+        state.traffic_pct = next_pct
+
+        if next_pct >= 100:
+            state.stable_version = canary_version
+            state.canary_version = None
+            state.status = "promoted"
+            state.history.append(
+                {
+                    "event": "canary_promoted",
+                    "branch": state.branch,
+                    "version": canary_version,
+                    "traffic_pct": 100,
+                }
+            )
+            if registry is not None:
+                registry.promote_version(
+                    canary_version, branch=state.branch, harness_id=state.harness_id
+                )
+            self._save_state()
+            return {"action": "promoted", "active_version": canary_version, "traffic_pct": 100}
+
+        state.history.append(
+            {
+                "event": "canary_advanced",
+                "branch": state.branch,
+                "canary_version": canary_version,
+                "traffic_pct": next_pct,
+            }
+        )
+        self._save_state()
+        return {"action": "advanced", "canary_version": canary_version, "traffic_pct": next_pct}
+
     def evaluate_and_advance(
         self,
         metrics: EvaluationMetrics,
@@ -141,74 +232,11 @@ class CanaryRolloutController:
         """Check SLOs on current canary metrics and either advance stage or auto-rollback."""
         if self.state is None or self.state.status != "canary" or not self.state.canary_version:
             raise ValueError("No active canary rollout to evaluate.")
-
-        violations = self.check_slo(metrics)
         canary_version = self.state.canary_version
+        violations = self.check_slo(metrics)
         if violations:
-            self.state.status = "rolled_back"
-            self.state.traffic_pct = 0
-            self.state.canary_version = None
-            self.state.history.append(
-                {
-                    "event": "auto_rollback",
-                    "branch": self.state.branch,
-                    "canary_version": canary_version,
-                    "restored_version": self.state.stable_version,
-                    "violations": violations,
-                }
-            )
-            if registry is not None:
-                active = registry.get_latest_promoted(branch=self.state.branch)
-                if active is not None and active.version == canary_version:
-                    registry.rollback(target_version=self.state.stable_version, branch=self.state.branch)
-            self._save_state()
-            return {
-                "action": "auto_rollback",
-                "violations": violations,
-                "active_version": self.state.stable_version,
-                "traffic_pct": 0,
-            }
-
-        next_idx = min(self.state.stage_index + 1, len(self.STAGES) - 1)
-        self.state.stage_index = next_idx
-        next_pct = self.STAGES[next_idx]
-        self.state.traffic_pct = next_pct
-
-        if next_pct >= 100:
-            self.state.stable_version = canary_version
-            self.state.canary_version = None
-            self.state.status = "promoted"
-            self.state.history.append(
-                {
-                    "event": "canary_promoted",
-                    "branch": self.state.branch,
-                    "version": canary_version,
-                    "traffic_pct": 100,
-                }
-            )
-            if registry is not None:
-                registry.promote_version(canary_version, branch=self.state.branch)
-            self._save_state()
-            return {
-                "action": "promoted",
-                "active_version": canary_version,
-                "traffic_pct": 100,
-            }
-
-        self.state.history.append(
-            {
-                "event": "canary_advanced",
-                "branch": self.state.branch,
-                "canary_version": canary_version,
-                "traffic_pct": next_pct,
-            }
-        )
-        self._save_state()
-        return {
-            "action": "advanced",
-            "canary_version": canary_version,
-            "traffic_pct": next_pct,
-        }
+            return self._handle_slo_breach(canary_version, violations, registry)
+        return self._advance_stage(canary_version, registry)
 
     def force_rollback(self, reason: str = "manual_rollback") -> CanaryState:
         """Immediately roll back the active canary to ``stable_version``."""

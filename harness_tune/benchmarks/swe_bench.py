@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -10,10 +11,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from harness_tune.agents.base import AbstractCodingAgent
-from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkSplit, BenchmarkTask
+from harness_tune.benchmarks.base import (
+    AbstractBenchmark,
+    BenchmarkSplit,
+    BenchmarkTask,
+    filter_and_split_tasks,
+)
 from harness_tune.core.io_utils import safe_task_workspace
 from harness_tune.core.manifest import HarnessManifest
 from harness_tune.core.trace import ExecutionTrace
+
+_SAFE_COMMIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^-]*$")
+_DJANGO_NODE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+\(([A-Za-z0-9_.]+)\)$")
 
 
 class SWEBenchAdapter(AbstractBenchmark):
@@ -89,7 +98,8 @@ class SWEBenchAdapter(AbstractBenchmark):
         )
 
     def _load_tasks_from_dataset(self) -> List[BenchmarkTask]:
-        assert self.dataset_path is not None
+        if self.dataset_path is None:
+            raise ValueError("dataset_path is required when loading SWE-bench tasks.")
         if not self.dataset_path.is_file():
             raise FileNotFoundError(f"SWE-bench dataset file not found: {self.dataset_path}")
         raw_text = self.dataset_path.read_text(encoding="utf-8")
@@ -138,55 +148,59 @@ class SWEBenchAdapter(AbstractBenchmark):
             ),
         ]
 
-    def _filter_tasks(self, tasks: List[BenchmarkTask]) -> List[BenchmarkTask]:
-        selected = (
-            [t for t in tasks if t.task_id in self.task_ids]
-            if self.task_ids is not None
-            else list(tasks)
-        )
-        if self.limit is not None:
-            selected = selected[: self.limit]
-        return selected
-
-    @staticmethod
-    def _half_split(tasks: List[BenchmarkTask]) -> BenchmarkSplit:
-        if len(tasks) <= 1:
-            return BenchmarkSplit(held_in=tasks, held_out=[])
-        mid = len(tasks) // 2
-        return BenchmarkSplit(held_in=tasks[:mid], held_out=tasks[mid:])
-
     def get_split(self) -> BenchmarkSplit:
         if self.custom_tasks is not None:
-            return self._half_split(self._filter_tasks(self.custom_tasks))
-
+            return filter_and_split_tasks(
+                self.custom_tasks, task_ids=self.task_ids, limit=self.limit
+            )
         if self.dataset_path is not None:
-            loaded = self._filter_tasks(self._load_tasks_from_dataset())
-            held_in = [t for t in loaded if t.metadata.get("split") == "held_in"]
-            held_out = [t for t in loaded if t.metadata.get("split") == "held_out"]
-            audit = [t for t in loaded if t.metadata.get("split") == "untouched_audit"]
-            if held_in or held_out or audit:
-                return BenchmarkSplit(held_in=held_in, held_out=held_out, untouched_audit=audit)
-            return self._half_split(loaded)
+            return filter_and_split_tasks(
+                self._load_tasks_from_dataset(),
+                task_ids=self.task_ids,
+                limit=self.limit,
+                respect_metadata_split=True,
+            )
+        return filter_and_split_tasks(
+            self._default_tasks(), task_ids=self.task_ids, limit=self.limit
+        )
 
-        return self._half_split(self._filter_tasks(self._default_tasks()))
+    @staticmethod
+    def _validate_contained_dir(base_dir: Path, candidate: Path, label: str) -> Path:
+        base_resolved = base_dir.resolve()
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(base_resolved):
+            raise ValueError(f"{label} escapes base directory: {candidate}")
+        return resolved
 
     def _resolve_repo_source(self, task: BenchmarkTask) -> Optional[Path]:
         if task.workspace_template:
-            tpl = Path(task.workspace_template)
+            raw_tpl = str(task.workspace_template)
+            tpl = Path(raw_tpl)
             if not tpl.is_absolute() and self.dataset_path is not None:
-                tpl = self.dataset_path.parent / tpl
-            if tpl.is_dir():
-                return tpl
+                if ".." in Path(raw_tpl).parts:
+                    raise ValueError(f"workspace_template contains traversal: {raw_tpl!r}")
+                base = self.dataset_path.parent
+                resolved = self._validate_contained_dir(base, base / tpl, "workspace_template")
+                if resolved.is_dir():
+                    return resolved
+            elif tpl.is_dir():
+                return tpl.resolve()
+
         repo = task.metadata.get("repo")
         if self.repos_dir and isinstance(repo, str) and repo.strip():
+            repo_str = repo.strip()
+            if repo_str.startswith(("/", "\\", "-")) or ".." in Path(repo_str).parts:
+                raise ValueError(f"Unsafe repo identifier: {repo!r}")
+            repos_base = self.repos_dir.resolve()
             candidates = (
-                self.repos_dir / repo.replace("/", "__"),
-                self.repos_dir / repo,
-                self.repos_dir / repo.split("/")[-1],
+                repos_base / repo_str.replace("/", "__"),
+                repos_base / repo_str,
+                repos_base / repo_str.split("/")[-1],
             )
             for cand in candidates:
-                if cand.is_dir():
-                    return cand
+                resolved = self._validate_contained_dir(repos_base, cand, "repo")
+                if resolved.is_dir():
+                    return resolved
         return None
 
     def _prepare_workspace(self, task_ws: Path, task: BenchmarkTask) -> None:
@@ -207,8 +221,11 @@ class SWEBenchAdapter(AbstractBenchmark):
 
         base_commit = task.metadata.get("base_commit")
         if base_commit and (task_ws / ".git").exists():
+            commit_str = str(base_commit).strip()
+            if not _SAFE_COMMIT_RE.fullmatch(commit_str):
+                raise ValueError(f"Invalid base_commit reference: {base_commit!r}")
             subprocess.run(
-                ["git", "-C", str(task_ws), "checkout", "--force", str(base_commit)],
+                ["git", "-C", str(task_ws), "checkout", "--force", commit_str],
                 check=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -226,6 +243,30 @@ class SWEBenchAdapter(AbstractBenchmark):
     ) -> None:
         if not (task_ws / ".git").exists():
             return
+        status_proc = subprocess.run(
+            ["git", "-C", str(task_ws), "status", "--porcelain", "--untracked-files=all"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        untracked = [
+            line[3:]
+            for line in status_proc.stdout.splitlines()
+            if line.startswith("?? ")
+            and "__pycache__" not in line[3:].split("/")
+            and not line[3:].endswith(".pyc")
+        ]
+        if untracked:
+            subprocess.run(
+                ["git", "-C", str(task_ws), "add", "-N", "--", *untracked],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
         diff_proc = subprocess.run(
             ["git", "-C", str(task_ws), "diff"],
             stdin=subprocess.DEVNULL,
@@ -243,7 +284,27 @@ class SWEBenchAdapter(AbstractBenchmark):
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     @staticmethod
-    def _verify_git_test_patch(task_ws: Path, task: BenchmarkTask) -> Tuple[bool, str]:
+    def _normalize_test_targets(targets: List[str], *, use_pytest: bool) -> List[str]:
+        normalized: List[str] = []
+        for raw in targets:
+            target = str(raw).strip()
+            if not target:
+                continue
+            if target.startswith("-") or "\x00" in target or "\n" in target or "\r" in target:
+                raise ValueError(f"Unsafe test target: {raw!r}")
+            if not use_pytest:
+                django_match = _DJANGO_NODE_RE.fullmatch(target)
+                if django_match:
+                    target = f"{django_match.group(2)}.{django_match.group(1)}"
+                elif "::" in target:
+                    file_part, *node_parts = target.split("::")
+                    mod_part = file_part.removesuffix(".py").replace("/", ".").replace("\\", ".")
+                    target = ".".join([mod_part, *node_parts])
+            normalized.append(target)
+        return normalized
+
+    @classmethod
+    def _verify_git_test_patch(cls, task_ws: Path, task: BenchmarkTask) -> Tuple[bool, str]:
         test_patch = task.metadata.get("test_patch")
         if isinstance(test_patch, str) and test_patch.strip() and (task_ws / ".git").exists():
             apply_proc = subprocess.run(
@@ -257,12 +318,14 @@ class SWEBenchAdapter(AbstractBenchmark):
             if apply_proc.returncode != 0:
                 return False, f"Failed to apply test_patch: {apply_proc.stderr or apply_proc.stdout}"
 
-        targets = [
+        raw_targets = [
             *task.metadata.get("fail_to_pass", []),
             *task.metadata.get("pass_to_pass", []),
         ]
-        if shutil.which("pytest"):
-            cmd = [sys.executable, "-m", "pytest", "-q", *targets] if targets else [sys.executable, "-m", "pytest", "-q"]
+        use_pytest = bool(shutil.which("pytest"))
+        targets = cls._normalize_test_targets(raw_targets, use_pytest=use_pytest)
+        if use_pytest:
+            cmd = [sys.executable, "-m", "pytest", "-q", "--", *targets] if targets else [sys.executable, "-m", "pytest", "-q"]
         else:
             cmd = (
                 [sys.executable, "-m", "unittest", *targets]
@@ -324,7 +387,7 @@ class SWEBenchAdapter(AbstractBenchmark):
                     if res.returncode != 0:
                         trace.passed = False
                         trace.verifier_output = f"SWE-bench test failure: {res.stderr or res.stdout}"
-                except Exception as ex:
+                except (OSError, subprocess.SubprocessError, ValueError) as ex:
                     trace.passed = False
                     trace.verifier_status = "error"
                     trace.verifier_output = f"SWE-bench verifier error: {str(ex)}"
@@ -337,7 +400,7 @@ class SWEBenchAdapter(AbstractBenchmark):
                         trace.passed = False
                         if not trace.error_summary:
                             trace.error_summary = f"SWE-bench test failure: {ver_out[:200]}"
-                except Exception as ex:
+                except (OSError, subprocess.SubprocessError, ValueError) as ex:
                     trace.passed = False
                     trace.verifier_status = "error"
                     trace.verifier_output = f"SWE-bench verifier error: {str(ex)}"

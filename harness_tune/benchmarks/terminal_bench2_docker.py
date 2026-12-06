@@ -623,7 +623,8 @@ class TerminalBench2DockerAdapter(AbstractBenchmark):
                     compat=provider_compat,
                 )
                 image, created_for_task = self._ensure_docker_image(task)
-                assert harness.base_dir is not None
+                if harness.base_dir is None:
+                    raise ValueError(f"Harness {harness.harness_id} requires base_dir for container execution.")
                 cid = self._start_container(
                     task=task,
                     image=image,

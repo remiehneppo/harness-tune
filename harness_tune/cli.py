@@ -53,7 +53,13 @@ def _add_shared_benchmark_args(p: argparse.ArgumentParser) -> None:
         "--dataset-path",
         type=str,
         default=None,
-        help="Custom JSON task file (terminal_bench) or local dataset directory (terminal_bench_2_full and terminal_bench_4_1_native)",
+        help="Custom JSON/JSONL task file (terminal_bench, swe_bench) or local dataset directory (terminal_bench_2_full and terminal_bench_4_1_native)",
+    )
+    p.add_argument(
+        "--repos-dir",
+        type=Path,
+        default=None,
+        help="Local git clones directory for swe_bench dataset evaluation",
     )
     p.add_argument(
         "--docker-network",
@@ -229,6 +235,7 @@ def _build_benchmark(args: argparse.Namespace):
         timeout_sec=args.timeout,
         limit=args.limit,
         task_ids=task_ids,
+        repos_dir=getattr(args, "repos_dir", None),
     )
 
 

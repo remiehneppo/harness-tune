@@ -115,6 +115,54 @@ class TestSWEBenchAdapter(unittest.TestCase):
             self.assertEqual(preds[0]["instance_id"], "org__demo-1")
             self.assertIn("return a + b", preds[0]["model_patch"])
 
+    def test_security_validation_untracked_diff_and_node_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repos_dir = root / "repos"
+            repos_dir.mkdir()
+            adapter = SWEBenchAdapter(repos_dir=repos_dir)
+
+            # Path traversal rejection in repo identifier
+            from harness_tune.benchmarks.base import BenchmarkTask
+            with self.assertRaises(ValueError):
+                adapter._resolve_repo_source(BenchmarkTask("t1", "swe", "x", metadata={"repo": "../../etc"}))
+            with self.assertRaises(ValueError):
+                adapter._resolve_repo_source(BenchmarkTask("t2", "swe", "x", metadata={"repo": "-evil"}))
+
+            # Leading '-' rejection in base_commit and test targets
+            evil_repo = repos_dir / "org__evil"
+            (evil_repo / ".git").mkdir(parents=True)
+            git_ws = root / "git_ws"
+            with self.assertRaises(ValueError):
+                adapter._prepare_workspace(
+                    git_ws,
+                    BenchmarkTask("t3", "swe", "x", metadata={"repo": "org/evil", "base_commit": "--upload-pack=x"}),
+                )
+            with self.assertRaises(ValueError):
+                adapter._normalize_test_targets(["-k", "foo"], use_pytest=True)
+
+            # Normalization for unittest
+            norm = adapter._normalize_test_targets(
+                ["tests/test_mod.py::Suite::test_a", "test_b (app.tests.Case)"], use_pytest=False
+            )
+            self.assertEqual(norm, ["tests.test_mod.Suite.test_a", "app.tests.Case.test_b"])
+
+            # Untracked new file is captured in predictions.jsonl
+            new_repo = root / "new_repo"
+            new_repo.mkdir()
+            subprocess.run(["git", "-C", str(new_repo), "init"], check=True, stdout=subprocess.PIPE)
+            (new_repo / "added_file.py").write_text("x = 1\n", encoding="utf-8")
+            pred_file = root / "preds.jsonl"
+            adapter._capture_prediction(
+                new_repo,
+                BenchmarkTask("new_1", "swe", "x"),
+                HarnessManifest("swe-h", "1.0.0", ModelProfile("local", "arex-2"), {}),
+                pred_file,
+            )
+            rec = json.loads(pred_file.read_text(encoding="utf-8").strip())
+            self.assertIn("added_file.py", rec["model_patch"])
+            self.assertIn("+x = 1", rec["model_patch"])
+
 
 if __name__ == "__main__":
     unittest.main()

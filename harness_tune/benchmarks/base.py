@@ -73,3 +73,28 @@ class AbstractBenchmark(ABC):
             "harness": harness.evaluation_identity(),
             "tasks": [self.task_identity(task) for task in tasks],
         })
+
+
+def filter_and_split_tasks(
+    tasks: List[BenchmarkTask],
+    *,
+    task_ids: Optional[List[str]] = None,
+    limit: Optional[int] = None,
+    respect_metadata_split: bool = False,
+) -> BenchmarkSplit:
+    """Filter tasks by ``task_ids`` / ``limit`` and split into held-in, held-out, and audit."""
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be non-negative.")
+    selected = [t for t in tasks if t.task_id in task_ids] if task_ids is not None else list(tasks)
+    if limit is not None:
+        selected = selected[:limit]
+    if respect_metadata_split:
+        held_in = [t for t in selected if t.metadata.get("split") == "held_in"]
+        held_out = [t for t in selected if t.metadata.get("split") == "held_out"]
+        audit = [t for t in selected if t.metadata.get("split") == "untouched_audit"]
+        if held_in or held_out or audit:
+            return BenchmarkSplit(held_in=held_in, held_out=held_out, untouched_audit=audit)
+    if len(selected) <= 1:
+        return BenchmarkSplit(held_in=selected, held_out=[])
+    mid = len(selected) // 2
+    return BenchmarkSplit(held_in=selected[:mid], held_out=selected[mid:])

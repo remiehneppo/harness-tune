@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from harness_tune.agents.pi_agent import PiCodingAgent
+from harness_tune.benchmarks.base import AbstractBenchmark
 from harness_tune.benchmarks.swe_bench import SWEBenchAdapter
 from harness_tune.benchmarks.terminal_bench import TerminalBenchAdapter
 from harness_tune.benchmarks.terminal_bench2_docker import trace_from_dict
@@ -85,20 +86,16 @@ def handle_candidate_propose(store: ControlPlaneStore, args: Dict[str, Any]) -> 
 
     orchestrator = str(args.get("orchestrator") or "heuristic")
     proposer_model = str(args.get("proposer_model") or DEFAULT_AGY_MODEL)
-    llm_caller = None
-    if orchestrator == "agy":
-        llm_caller = AgyCliClient(default_model=proposer_model).as_llm_caller()
-
+    llm_caller = AgyCliClient(default_model=proposer_model).as_llm_caller() if orchestrator == "agy" else None
     proposer = DedicatedProposer(
         proposer_model_name=proposer_model if orchestrator == "agy" else "heuristic",
         llm_caller=llm_caller,
         allow_heuristic_fallback=bool(args.get("allow_heuristic_fallback", True)),
     )
-    max_proposals = int(args.get("max_proposals", 3))
     candidates = proposer.propose(
         manifest=manifest,
         evidence=evidence,
-        max_proposals=max_proposals,
+        max_proposals=int(args.get("max_proposals", 3)),
         traces=traces,
     )
     return {
@@ -106,6 +103,18 @@ def handle_candidate_propose(store: ControlPlaneStore, args: Dict[str, Any]) -> 
         "diagnosis": proposer.last_diagnosis,
         "localization": proposer.last_localization,
     }
+
+
+def _resolve_materialized_output_dir(store: ControlPlaneStore, raw_output_dir: Any) -> Path:
+    if raw_output_dir is None:
+        base = store.candidates_dir
+    else:
+        base = Path(str(raw_output_dir)).resolve()
+        if not base.is_relative_to(store.state_dir.resolve()):
+            raise PermissionError("output_dir must reside inside the MCP control plane state_dir.")
+    isolated_dir = base / f"mat_{uuid4().hex[:10]}"
+    isolated_dir.mkdir(parents=True, exist_ok=True)
+    return isolated_dir
 
 
 def handle_candidate_materialize(store: ControlPlaneStore, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -118,9 +127,10 @@ def handle_candidate_materialize(store: ControlPlaneStore, args: Dict[str, Any])
     raw_cand = args.get("candidate")
     if not isinstance(raw_cand, dict):
         raise ValueError("candidate.materialize requires a 'candidate' object.")
-    patches = [DeclarativePatch(**p) for p in raw_cand.get("patches", [])]
-    if not patches:
+    raw_patches = raw_cand.get("patches")
+    if not isinstance(raw_patches, list) or not raw_patches:
         raise ValueError("candidate.materialize requires at least one patch.")
+    patches = [DeclarativePatch(**p) for p in raw_patches]
     candidate = HarnessCandidate(
         candidate_id=str(raw_cand["candidate_id"]),
         target_model=str(raw_cand.get("target_model") or baseline.model_profile.model_name),
@@ -131,11 +141,11 @@ def handle_candidate_materialize(store: ControlPlaneStore, args: Dict[str, Any])
         regression_risk=str(raw_cand.get("regression_risk") or "low"),
     )
 
-    out_base = Path(str(args["output_dir"])).resolve() if args.get("output_dir") else store.candidates_dir
-    patcher = IsolatedPatcher(excluded_root=store.state_dir)
-    materialized = patcher.materialize(baseline, candidate, out_base)
+    out_base = _resolve_materialized_output_dir(store, args.get("output_dir"))
+    materialized = IsolatedPatcher(excluded_root=store.state_dir).materialize(baseline, candidate, out_base)
+    if not materialized.base_dir or not materialized.manifest_rel_path:
+        raise ValueError("Materialized manifest is missing base_dir or manifest_rel_path.")
     store.register_harness(materialized)
-    assert materialized.base_dir is not None and materialized.manifest_rel_path is not None
     return {
         "harness_id": materialized.harness_id,
         "version": materialized.version,
@@ -145,6 +155,30 @@ def handle_candidate_materialize(store: ControlPlaneStore, args: Dict[str, Any])
     }
 
 
+def _build_mcp_adapter(args: Dict[str, Any]) -> Tuple[str, AbstractBenchmark]:
+    benchmark_name = str(args.get("benchmark") or "terminal_bench")
+    timeout_sec = int(args.get("timeout_sec", 180))
+    limit = int(args["limit"]) if args.get("limit") is not None else None
+    raw_ids = args.get("task_ids")
+    task_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else None
+    dataset_path = str(args["dataset_path"]) if args.get("dataset_path") else None
+    repos_dir = str(args["repos_dir"]) if args.get("repos_dir") else None
+
+    if benchmark_name == "terminal_bench":
+        return benchmark_name, TerminalBenchAdapter(
+            tasks_file=dataset_path, timeout_sec=timeout_sec, limit=limit, task_ids=task_ids
+        )
+    if benchmark_name == "swe_bench":
+        return benchmark_name, SWEBenchAdapter(
+            dataset_path=dataset_path,
+            timeout_sec=timeout_sec,
+            limit=limit,
+            task_ids=task_ids,
+            repos_dir=repos_dir,
+        )
+    raise ValueError(f"Unsupported benchmark for MCP run: {benchmark_name!r}")
+
+
 def handle_benchmark_run(store: ControlPlaneStore, args: Dict[str, Any]) -> Dict[str, Any]:
     manifest_path = args.get("manifest_path")
     if not isinstance(manifest_path, str) or not manifest_path:
@@ -152,26 +186,9 @@ def handle_benchmark_run(store: ControlPlaneStore, args: Dict[str, Any]) -> Dict
     manifest = HarnessManifest.load(manifest_path)
     store.register_harness(manifest)
 
-    benchmark_name = str(args.get("benchmark") or "terminal_bench")
+    benchmark_name, adapter = _build_mcp_adapter(args)
     agent_mode = str(args.get("agent_mode") or "simulated")
     split_choice = str(args.get("split") or "both")
-    timeout_sec = int(args.get("timeout_sec", 180))
-    limit = int(args["limit"]) if args.get("limit") is not None else None
-    raw_ids = args.get("task_ids")
-    task_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else None
-    dataset_path = str(args["dataset_path"]) if args.get("dataset_path") else None
-
-    if benchmark_name == "terminal_bench":
-        adapter = TerminalBenchAdapter(
-            tasks_file=dataset_path, timeout_sec=timeout_sec, limit=limit, task_ids=task_ids
-        )
-    elif benchmark_name == "swe_bench":
-        adapter = SWEBenchAdapter(
-            dataset_path=dataset_path, timeout_sec=timeout_sec, limit=limit, task_ids=task_ids
-        )
-    else:
-        raise ValueError(f"Unsupported benchmark for MCP run: {benchmark_name!r}")
-
     split = adapter.get_split()
     agent = PiCodingAgent(mode=agent_mode, provider=manifest.model_profile.provider)
     exp_id = str(args.get("experiment_id") or f"exp_{uuid4().hex[:12]}")
@@ -194,21 +211,26 @@ def handle_benchmark_run(store: ControlPlaneStore, args: Dict[str, Any]) -> Dict
 
     metrics_in = asdict(EvaluationMetrics.from_traces(traces_in))
     metrics_ho = asdict(EvaluationMetrics.from_traces(traces_ho))
-    eval_payload = {
-        "experiment_id": exp_id,
-        "harness_id": manifest.harness_id,
-        "version": manifest.version,
-        "manifest_path": str((manifest.base_dir / manifest.manifest_rel_path).resolve())
+    resolved_manifest_path = (
+        str((manifest.base_dir / manifest.manifest_rel_path).resolve())
         if manifest.base_dir and manifest.manifest_rel_path
-        else str(Path(manifest_path).resolve()),
-        "benchmark": benchmark_name,
-        "trace_run_id": run_id,
-        "metrics_in": metrics_in,
-        "metrics_ho": metrics_ho,
-        "traces_in": [asdict(t) for t in traces_in],
-        "traces_ho": [asdict(t) for t in traces_ho],
-    }
-    store.save_eval(exp_id, eval_payload)
+        else str(Path(manifest_path).resolve())
+    )
+    store.save_eval(
+        exp_id,
+        {
+            "experiment_id": exp_id,
+            "harness_id": manifest.harness_id,
+            "version": manifest.version,
+            "manifest_path": resolved_manifest_path,
+            "benchmark": benchmark_name,
+            "trace_run_id": run_id,
+            "metrics_in": metrics_in,
+            "metrics_ho": metrics_ho,
+            "traces_in": [asdict(t) for t in traces_in],
+            "traces_ho": [asdict(t) for t in traces_ho],
+        },
+    )
     return {
         "experiment_id": exp_id,
         "eval_uri": f"eval://{exp_id}",
@@ -234,8 +256,7 @@ def handle_candidate_compare(store: ControlPlaneStore, args: Dict[str, Any]) -> 
         raise ValueError("candidate.compare requires 'baseline_experiment_id' and 'candidate_experiment_id'.")
     base_eval = store.load_eval(base_id)
     cand_eval = store.load_eval(cand_id)
-    gate = _gate_from_args(args)
-    return gate.compare_traces(
+    return _gate_from_args(args).compare_traces(
         [trace_from_dict(t) for t in base_eval.get("traces_in", [])],
         [trace_from_dict(t) for t in cand_eval.get("traces_in", [])],
         [trace_from_dict(t) for t in base_eval.get("traces_ho", [])],
@@ -244,32 +265,135 @@ def handle_candidate_compare(store: ControlPlaneStore, args: Dict[str, Any]) -> 
     )
 
 
+def _verify_promotion_gate(
+    store: ControlPlaneStore,
+    args: Dict[str, Any],
+    harness_id: str,
+    version: str,
+    branch: str,
+) -> Tuple[str, EvaluationMetrics, EvaluationMetrics, float]:
+    base_exp = args.get("baseline_experiment_id")
+    cand_exp = args.get("candidate_experiment_id")
+    explicit_lineage = str(args["lineage_id"]) if args.get("lineage_id") else None
+
+    if not base_exp or not cand_exp:
+        lineage_id = explicit_lineage or harness_id
+        if bool(args.get("allow_initial_baseline", False)) and store.registry.get_latest_promoted(
+            branch=branch, harness_id=lineage_id
+        ) is None:
+            empty = EvaluationMetrics(0.0, 0, 0, 0.0, 0.0, 0.0)
+            return lineage_id, empty, empty, 0.0
+        raise ValueError(
+            "candidate.promote requires both 'baseline_experiment_id' and 'candidate_experiment_id' "
+            "(or allow_initial_baseline=true when no active baseline exists)."
+        )
+
+    base_eval = store.load_eval(str(base_exp))
+    cand_eval = store.load_eval(str(cand_exp))
+    if cand_eval.get("harness_id") != harness_id or cand_eval.get("version") != version:
+        raise ValueError(
+            f"Candidate experiment {cand_exp!r} belongs to "
+            f"{cand_eval.get('harness_id')}/{cand_eval.get('version')}, expected {harness_id}/{version}."
+        )
+    comparison = handle_candidate_compare(
+        store,
+        {**args, "baseline_experiment_id": str(base_exp), "candidate_experiment_id": str(cand_exp)},
+    )
+    if not comparison["accepted"]:
+        raise ValueError(f"Promotion denied by regression gate: {comparison['reason']}")
+
+    lineage_id = explicit_lineage or str(base_eval.get("harness_id") or harness_id)
+    metrics_in = EvaluationMetrics(**cand_eval["metrics_in"])
+    metrics_ho = EvaluationMetrics(**cand_eval["metrics_ho"])
+    return lineage_id, metrics_in, metrics_ho, float(comparison["utility_score"])
+
+
+def _start_canary_rollout(
+    store: ControlPlaneStore,
+    args: Dict[str, Any],
+    lineage_id: str,
+    version: str,
+    branch: str,
+    metrics_ho: EvaluationMetrics,
+) -> Dict[str, Any]:
+    current = store.registry.get_latest_promoted(branch=branch, harness_id=lineage_id)
+    stable_version = str(args.get("stable_version") or (current.version if current else "baseline"))
+    slo_cfg = args.get("slo") if isinstance(args.get("slo"), dict) else {}
+    slo = RolloutSLO(
+        min_pass_rate=float(slo_cfg.get("min_pass_rate", metrics_ho.pass_rate)),
+        max_latency_ms=float(slo_cfg["max_latency_ms"]) if slo_cfg.get("max_latency_ms") is not None else None,
+        max_cost_usd=float(slo_cfg["max_cost_usd"]) if slo_cfg.get("max_cost_usd") is not None else None,
+        max_safety_violations=int(slo_cfg.get("max_safety_violations", 0)),
+    )
+    canary_state = store.rollout.start_canary(
+        harness_id=lineage_id,
+        stable_version=stable_version,
+        canary_version=version,
+        slo=slo,
+        branch=branch,
+    )
+    return {
+        "promoted": False,
+        "canary": asdict(canary_state),
+        "resource_uri": f"lineage://{lineage_id}",
+    }
+
+
+def _handle_canary_action(store: ControlPlaneStore, args: Dict[str, Any], harness_id: str) -> Optional[Dict[str, Any]]:
+    action = args.get("canary_action")
+    if action is None or action == "start":
+        return None
+    if action == "route":
+        if store.rollout.state is None:
+            raise ValueError("No active rollout state initialized.")
+        request_key = str(args.get("request_key") or "default")
+        routed = store.rollout.route_traffic(request_key)
+        return {
+            "action": "routed",
+            "version": routed,
+            "traffic_pct": store.rollout.state.traffic_pct,
+            "status": store.rollout.state.status,
+            "resource_uri": f"lineage://{store.rollout.state.harness_id}",
+        }
+    if action == "advance":
+        exp_id = args.get("experiment_id")
+        if exp_id:
+            eval_doc = store.load_eval(str(exp_id))
+            metrics = EvaluationMetrics(**eval_doc["metrics_ho"])
+        elif isinstance(args.get("slo"), dict) and "pass_rate" in args["slo"]:
+            metrics = EvaluationMetrics(
+                pass_rate=float(args["slo"]["pass_rate"]),
+                total_runs=int(args["slo"].get("total_runs", 1)),
+                passed_runs=int(args["slo"].get("passed_runs", 1)),
+                avg_tokens=0.0,
+                avg_latency_ms=float(args["slo"].get("avg_latency_ms", 0.0)),
+                total_cost_usd=float(args["slo"].get("total_cost_usd", 0.0)),
+                safety_violations=int(args["slo"].get("safety_violations", 0)),
+            )
+        else:
+            raise ValueError("canary_action='advance' requires 'experiment_id'.")
+        outcome = store.rollout.evaluate_and_advance(metrics, registry=store.registry)
+        lineage_target = store.rollout.state.harness_id if store.rollout.state else harness_id
+        return {**outcome, "resource_uri": f"lineage://{lineage_target}"}
+    raise ValueError(f"Unsupported canary_action: {action!r}")
+
+
 def handle_candidate_promote(store: ControlPlaneStore, args: Dict[str, Any]) -> Dict[str, Any]:
     harness_id = str(args.get("harness_id") or "")
     version = str(args.get("version") or "")
     if not harness_id or not version:
         raise ValueError("candidate.promote requires 'harness_id' and 'version'.")
+
+    canary_result = _handle_canary_action(store, args, harness_id)
+    if canary_result is not None:
+        return canary_result
+
     branch = str(args.get("branch") or "main")
     manifest = store.resolve_harness(harness_id, version)
-
-    base_exp = args.get("baseline_experiment_id")
-    cand_exp = args.get("candidate_experiment_id")
-    metrics_in = EvaluationMetrics(0.0, 0, 0, 0.0, 0.0, 0.0)
-    metrics_ho = EvaluationMetrics(0.0, 0, 0, 0.0, 0.0, 0.0)
-    utility = 0.0
-    if base_exp and cand_exp:
-        comparison = handle_candidate_compare(
-            store,
-            {**args, "baseline_experiment_id": str(base_exp), "candidate_experiment_id": str(cand_exp)},
-        )
-        if not comparison["accepted"]:
-            raise ValueError(f"Promotion denied by regression gate: {comparison['reason']}")
-        cand_eval = store.load_eval(str(cand_exp))
-        metrics_in = EvaluationMetrics(**cand_eval["metrics_in"])
-        metrics_ho = EvaluationMetrics(**cand_eval["metrics_ho"])
-        utility = float(comparison["utility_score"])
-
-    if store.registry._find_version(version) is None:
+    lineage_id, metrics_in, metrics_ho, utility = _verify_promotion_gate(
+        store, args, harness_id, version, branch
+    )
+    if store.registry.find_version(version, harness_id=lineage_id) is None:
         store.registry.record_run(
             manifest=manifest,
             parent_version=args.get("parent_version"),
@@ -278,41 +402,20 @@ def handle_candidate_promote(store: ControlPlaneStore, args: Dict[str, Any]) -> 
             utility=utility,
             hypothesis=str(args.get("hypothesis") or "Promoted via MCP control plane"),
             promoted=False,
-            avg_latency_ms=metrics_ho.avg_latency_ms,
-            total_cost_usd=metrics_ho.total_cost_usd,
-            avg_tool_calls=metrics_ho.avg_tool_calls,
+            metrics=metrics_ho,
             safety_violations=metrics_in.safety_violations + metrics_ho.safety_violations,
             branch=branch,
+            lineage_id=lineage_id,
         )
 
     if bool(args.get("canary", False)):
-        current = store.registry.get_latest_promoted(branch=branch)
-        stable_version = str(args.get("stable_version") or (current.version if current else "baseline"))
-        slo_cfg = args.get("slo") if isinstance(args.get("slo"), dict) else {}
-        slo = RolloutSLO(
-            min_pass_rate=float(slo_cfg.get("min_pass_rate", metrics_ho.pass_rate)),
-            max_latency_ms=float(slo_cfg["max_latency_ms"]) if slo_cfg.get("max_latency_ms") is not None else None,
-            max_cost_usd=float(slo_cfg["max_cost_usd"]) if slo_cfg.get("max_cost_usd") is not None else None,
-            max_safety_violations=int(slo_cfg.get("max_safety_violations", 0)),
-        )
-        canary_state = store.rollout.start_canary(
-            harness_id=harness_id,
-            stable_version=stable_version,
-            canary_version=version,
-            slo=slo,
-            branch=branch,
-        )
-        return {
-            "promoted": False,
-            "canary": asdict(canary_state),
-            "resource_uri": f"lineage://{harness_id}",
-        }
+        return _start_canary_rollout(store, args, lineage_id, version, branch, metrics_ho)
 
-    node = store.registry.promote_version(version, branch=branch)
+    node = store.registry.promote_version(version, branch=branch, harness_id=lineage_id)
     return {
         "promoted": True,
         "node": asdict(node),
-        "resource_uri": f"lineage://{harness_id}",
+        "resource_uri": f"lineage://{lineage_id}",
     }
 
 
@@ -322,8 +425,10 @@ def handle_candidate_rollback(store: ControlPlaneStore, args: Dict[str, Any]) ->
         raise ValueError("candidate.rollback requires 'harness_id'.")
     branch = str(args.get("branch") or "main")
     target_version = str(args["target_version"]) if args.get("target_version") else None
-    restored, rolled_back = store.registry.rollback(target_version=target_version, branch=branch)
-    if store.rollout.state is not None:
+    restored, rolled_back = store.registry.rollback(
+        target_version=target_version, branch=branch, harness_id=harness_id
+    )
+    if store.rollout.state is not None and store.rollout.state.harness_id == harness_id:
         store.rollout.force_rollback(reason=str(args.get("reason") or "mcp_rollback"))
     return {
         "restored_version": restored.version,

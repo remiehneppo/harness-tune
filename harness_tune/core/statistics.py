@@ -55,8 +55,15 @@ def paired_bootstrap_compare(
     n_resamples: int = 2000,
     confidence_level: float = 0.95,
     seed: int = 42,
+    strict_pairing: bool = True,
 ) -> PairedBootstrapResult:
-    """Run a deterministic paired bootstrap test on per-task binary pass outcomes."""
+    """Run a deterministic paired bootstrap test on per-task binary pass outcomes.
+
+    ``p_value_non_regression`` is the bootstrap tail probability ``P(delta* < 0)``
+    (fraction of resampled mean deltas strictly below zero).
+    ``p_value_improvement`` is the one-sided bootstrap tail probability ``P(delta* <= 0)``
+    against the null hypothesis of no positive improvement.
+    """
     if not 0.0 < confidence_level < 1.0:
         raise ValueError(f"confidence_level must be in (0, 1), got {confidence_level}")
     if n_resamples < 1:
@@ -64,6 +71,10 @@ def paired_bootstrap_compare(
 
     base_map = _index_by_task(baseline_traces, "baseline")
     cand_map = _index_by_task(candidate_traces, "candidate")
+    if strict_pairing and base_map.keys() != cand_map.keys():
+        raise ValueError(
+            "Paired bootstrap requires identical task_id sets between baseline and candidate."
+        )
     shared_ids = sorted(base_map.keys() & cand_map.keys())
     if not shared_ids:
         raise ValueError("Paired bootstrap requires at least one overlapping task_id.")

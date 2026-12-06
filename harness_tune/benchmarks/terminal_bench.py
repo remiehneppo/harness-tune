@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import List, Optional
-from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkTask, BenchmarkSplit
+from harness_tune.benchmarks.base import AbstractBenchmark, BenchmarkTask, BenchmarkSplit, filter_and_split_tasks
 from harness_tune.agents.base import AbstractCodingAgent
 from harness_tune.core.io_utils import safe_task_workspace
 from harness_tune.core.manifest import HarnessManifest
@@ -36,25 +36,9 @@ class TerminalBenchAdapter(AbstractBenchmark):
         self.limit = limit
         self.task_ids = [t.strip() for t in task_ids if t.strip()] if task_ids else None
 
-    def _filter_tasks(self, tasks: List[BenchmarkTask]) -> List[BenchmarkTask]:
-        selected = (
-            [t for t in tasks if t.task_id in self.task_ids]
-            if self.task_ids is not None
-            else list(tasks)
-        )
-        if self.limit is not None:
-            selected = selected[: self.limit]
-        return selected
-
-    @staticmethod
-    def _half_split(tasks: List[BenchmarkTask]) -> BenchmarkSplit:
-        if len(tasks) <= 1:
-            return BenchmarkSplit(held_in=tasks, held_out=[])
-        mid = len(tasks) // 2
-        return BenchmarkSplit(held_in=tasks[:mid], held_out=tasks[mid:])
-
     def _load_tasks_from_file(self) -> List[BenchmarkTask]:
-        assert self.tasks_file is not None
+        if self.tasks_file is None:
+            raise ValueError("tasks_file is required when loading tasks from disk.")
         raw = json.loads(self.tasks_file.read_text(encoding="utf-8"))
         items = raw.get("tasks", raw) if isinstance(raw, dict) else raw
         tasks: List[BenchmarkTask] = []
@@ -76,18 +60,19 @@ class TerminalBenchAdapter(AbstractBenchmark):
 
     def get_split(self) -> BenchmarkSplit:
         if self.custom_tasks is not None:
-            return self._half_split(self._filter_tasks(self.custom_tasks))
-
+            return filter_and_split_tasks(
+                self.custom_tasks, task_ids=self.task_ids, limit=self.limit
+            )
         if self.tasks_file is not None:
-            loaded = self._filter_tasks(self._load_tasks_from_file())
-            held_in = [t for t in loaded if t.metadata.get("split") == "held_in"]
-            held_out = [t for t in loaded if t.metadata.get("split") == "held_out"]
-            audit = [t for t in loaded if t.metadata.get("split") == "untouched_audit"]
-            if held_in or held_out or audit:
-                return BenchmarkSplit(held_in=held_in, held_out=held_out, untouched_audit=audit)
-            return self._half_split(loaded)
-
-        return self._half_split(self._filter_tasks(self._default_tasks()))
+            return filter_and_split_tasks(
+                self._load_tasks_from_file(),
+                task_ids=self.task_ids,
+                limit=self.limit,
+                respect_metadata_split=True,
+            )
+        return filter_and_split_tasks(
+            self._default_tasks(), task_ids=self.task_ids, limit=self.limit
+        )
 
     def _default_tasks(self) -> List[BenchmarkTask]:
         return [

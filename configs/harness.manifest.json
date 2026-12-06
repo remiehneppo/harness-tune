@@ -14,6 +14,7 @@
     ],
     "tool_policy": "configs/tools.yaml",
     "runtime_policy": "configs/runtime.yaml",
+    "memory_policy": "configs/memory.yaml",
     "verification_policy": "configs/verification.yaml"
   },
   "immutable_boundaries": [
