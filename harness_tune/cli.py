@@ -75,8 +75,8 @@ def _add_shared_benchmark_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--timeout",
         type=int,
-        default=300,
-        help="Per-task execution timeout in seconds (default: 300)",
+        default=1200,
+        help="Per-task execution timeout in seconds (default: 1200)",
     )
     p.add_argument(
         "--user-profile",

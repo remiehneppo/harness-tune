@@ -40,6 +40,8 @@ class Endpoint:
             "openai": ("https://api.openai.com/v1", "openai-responses", ("OPENAI_API_KEY",), ("text", "image")),
             "anthropic": ("https://api.anthropic.com/v1", "anthropic-messages",
                           ("ANTHROPIC_API_KEY",), ("text", "image")),
+            "openrouter": ("https://openrouter.ai/api/v1", "openai-completions",
+                           ("OPENROUTER_API_KEY",), ("text", "image")),
         }
         default_url, default_api, key_names, default_modalities = defaults.get(
             provider, ("", "openai-completions", (), ("text",))

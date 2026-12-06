@@ -22,6 +22,16 @@ class UnixHTTPConnection(HTTPConnection):
 
 
 class NativeModelRelayTest(unittest.TestCase):
+    def test_openrouter_uses_default_endpoint_and_environment_key(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            Path, "home", return_value=Path(directory)
+        ), patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}, clear=True):
+            endpoint = Endpoint.from_pi("openrouter", "qwen/qwen4-35b-a3b")
+        self.assertEqual(endpoint.url, "https://openrouter.ai/api/v1")
+        self.assertEqual(endpoint.key, "test-key")
+        self.assertEqual(endpoint.api, "openai-completions")
+        self.assertEqual(endpoint.modalities, ("text", "image"))
+
     def test_only_selected_inference_is_forwarded_with_host_credentials(self):
         for api, route, auth_header, auth_value in (
             ("openai-completions", "/chat/completions", "Authorization", "Bearer private-key"),

@@ -64,6 +64,7 @@ RECIPES = {
         "3.13", "3.13", (("data", "data"),), ("output",),
         executable_links=(("data/dbgw.py", "data/dbgw"),),
     ),
+    "roy-polymorph-cn": Recipe("3.11", "3.12", (("data", "data"),), ("results",)),
     "telecom-entity-resolution": Recipe("3.12", "3.12", (("data", "data"),), ("output",)),
 }
 
@@ -180,9 +181,11 @@ def task_block(task, config):
         return "Multi-service topology has no native service recipe"
     if task.name in {
         "batched-eval-parity", "embedding-drift-monitor", "mvcc-lsm-compaction", "ontology-kg-querying",
-        "session-window-debug", "wal-recovery-ordering",
+        "risk-scorer-replay", "rs-archive-clone", "session-window-debug", "wal-recovery-ordering",
     }:
         return "Upstream verifier requires a separate worker UID; no native multi-UID recipe"
+    if task.name == "satb-audio-transcription":
+        return "Pi's isolated tools do not support the audio input required by this task"
     if task.name not in RECIPES:
         bases = []
         for role, path in (("agent", task / "environment/Dockerfile"), ("verifier", task / "tests/Dockerfile")):

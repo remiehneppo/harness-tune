@@ -228,6 +228,7 @@ The native runner inventories the 66 tasks from release 4.1.0. Pass a local
 checkout or its `tasks/` directory with `--dataset-path`, or let the runner
 cache the pinned Git release. Use `--task-ids` with comma-separated IDs or
 `--limit` for a smaller run. `--timeout` sets the Pi time budget in seconds.
+The default is 1200 seconds (20 minutes) per task.
 
 The runner needs x86_64 Linux, Bubblewrap with working user namespaces,
 `mmdebstrap`, `uv`, and a managed Pi installation. It builds a reusable Ubuntu
